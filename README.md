@@ -449,11 +449,12 @@ Two workflows, split by how long the answer takes.
 
 **[`ci`](.github/workflows/ci.yml)** is the fast gate: everything that can be proven from
 files alone. Five jobs run in parallel, so the wall-clock time is that of the slowest job
-rather than the sum. No job builds a container image.
+rather than the sum: about 25 seconds with a warm Go cache, about a minute and a half
+without one. No job builds a container image.
 
 | Job | Checks |
 |---|---|
-| `app` | `gofmt`, `go vet`, `go test -race` (including the telemetry contract test), `go build` |
+| `app` | `gofmt`, then `go vet` and `go test -race` side by side (including the telemetry contract test), `go build` |
 | `generated` | SLO rules and dashboards match their generators (`--check`); the generators' own validation |
 | `rules` | `promtool check config`, `promtool check rules`, `promtool test rules`, `amtool check-config` |
 | `collector` | `alloy validate` |
@@ -463,7 +464,7 @@ Tools run from the same image versions as the stack, read from `docker-compose.y
 version bump is validated by the version it bumps to.
 
 **[`e2e`](.github/workflows/e2e.yml)** is the slow proof: it starts the whole stack on the
-runner and runs the smoke test against it. It runs beside `ci` on pull requests that touch
+runner and runs the smoke test against it, in about three minutes. It runs beside `ci` on pull requests that touch
 the stack, on every push to `main`, weekly (to catch upstream drift when nothing is merged)
 and on demand.
 
