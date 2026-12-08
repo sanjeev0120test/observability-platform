@@ -203,6 +203,10 @@ def rules():
     alerts = attempt("alertmanager", lambda: get(f"{AM}/api/v2/alerts")) or []
     names = {a["labels"]["alertname"] for a in alerts}
     check("Alertmanager received the Watchdog from Prometheus", "Watchdog" in names)
+    limit = prom_value('max(snip_links_limit{job="snip"})')
+    cache = prom_value('max(snip_cache_limit{job="snip"})')
+    check("the link store exports its limit", limit == 100000, f"{limit}")
+    check("the redirect cache exports its limit", cache == 5000, f"{cache}")
     print(f"       firing right now: {[n for n in firing if n != 'Watchdog'] or 'nothing but the Watchdog'}")
 
 
@@ -338,6 +342,12 @@ def correlation():
         found = [e for s in data["data"] for e in s["exemplars"]]
         check("request latency histogram carries trace exemplars",
               bool(found) and "trace_id" in found[0]["labels"], f"{len(found)} exemplars in the last 5m")
+        if not found:
+            return
+        trace_id = found[0]["labels"]["trace_id"]
+        trace = get(f"{TEMPO}/api/traces/{trace_id}")
+        spans = sum(len(ss.get("spans", [])) for b in trace.get("batches", []) for ss in b.get("scopeSpans", []))
+        check("exemplar trace resolves in Tempo", spans > 0, f"{spans} spans")
 
     def service_graph():
         edges = sorted(f"{r['metric'].get('client')}->{r['metric'].get('server')}"

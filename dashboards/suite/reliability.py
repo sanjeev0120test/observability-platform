@@ -574,11 +574,13 @@ def capacity():
 
     used = thresholds((None, GREEN), (0.7, ORANGE), (0.85, RED))
     d.row("Headroom")
-    d.add(gauge("Link store", [prom('max(snip_links_stored{job="snip"}) / 100000')], "percentunit",
-                "Links held against the store's capacity of 100,000. At 100% creations fail with 507.", used), 4, 6)
-    d.add(gauge("Redirect cache", [prom('max(snip_cache_entries{job="snip"}) / 5000')], "percentunit",
-                "Cache entries against the cache's capacity of 5,000. A full cache evicts, which lowers "
-                "the hit ratio.", thresholds((None, GREEN), (0.9, YELLOW))), 4, 6)
+    d.add(gauge("Link store", [prom(
+        'max(snip_links_stored{job="snip"}) / max(snip_links_limit{job="snip"})')], "percentunit",
+        "Links held against snip_links_limit. At 100% creations fail with 507.", used), 4, 6)
+    d.add(gauge("Redirect cache", [prom(
+        'max(snip_cache_entries{job="snip"}) / max(snip_cache_limit{job="snip"})')], "percentunit",
+        "Cache entries against snip_cache_limit. A full cache evicts, which lowers the hit ratio.",
+        thresholds((None, GREEN), (0.9, YELLOW))), 4, 6)
     d.add(gauge("CPU (snip)", [prom(
         'sum(rate(process_cpu_time_seconds_total{job="snip"}[<ri>])) / max(go_processor_limit{job="snip"})')],
         "percentunit", "CPU used as a share of the cores available to the Go scheduler.", used), 4, 6)
@@ -615,11 +617,13 @@ def capacity():
     d.add(timeseries("Link store growth", [
         prom('max(snip_links_stored{job="snip"})', "links stored"),
         prom('max(predict_linear(snip_links_stored{job="snip"}[30m], 6 * 3600))', "forecast in 6h"),
-        prom("vector(100000)", "capacity")],
-        "short", "Links stored, with a linear forecast six hours ahead based on the last 30 minutes.",
+        prom('max(snip_links_limit{job="snip"})', "capacity")],
+        "short", "Links stored, with a linear forecast six hours ahead based on the last 30 minutes. "
+                 "Capacity is the limit the process exports, not a number baked into the dashboard.",
         overrides=[dashed("capacity", RED), dashed("forecast in 6h", BLUE)]), 8, 8)
     d.add(stat("Link store full in", [prom(
-        '(100000 - max(snip_links_stored{job="snip"})) / (max(deriv(snip_links_stored{job="snip"}[30m])) > 0)',
+        '(max(snip_links_limit{job="snip"}) - max(snip_links_stored{job="snip"}))'
+        ' / (max(deriv(snip_links_stored{job="snip"}[30m])) > 0)',
         instant=True)], "dtdurations",
         "Time until the link store is full at the growth rate of the last 30 minutes.",
         thresholds((None, RED), (86400, ORANGE), (7 * 86400, GREEN)), graph="none", decimals=1,

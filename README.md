@@ -177,10 +177,11 @@ Prometheus.
 | `db_client_operation_duration_seconds` | histogram | `db_operation_name`, `snip_store_result`, `error_type` | snip |
 | `snip_links_created_total` | counter | - | snip |
 | `snip_redirects_total` | counter | `snip_redirect_result` | snip |
-| `snip_cache_requests_total`, `snip_cache_entries` | counter, gauge | `snip_cache_result` | snip |
+| `snip_cache_requests_total` | counter | `snip_cache_result` | snip |
 | `snip_url_validation_failures_total` | counter | `snip_validation_reason` | snip |
 | `snip_http_panics_total` | counter | - | snip |
-| `snip_links_stored` | gauge | - | snip |
+| `snip_links_stored`, `snip_links_limit` | gauge | - | snip |
+| `snip_cache_entries`, `snip_cache_limit` | gauge | - | snip |
 | `snip_chaos_active`, `snip_chaos_error_rate`, `snip_chaos_latency_seconds` | gauge | - | snip |
 | `loadgen_requests_total` | counter | `loadgen_scenario`, `loadgen_outcome` | loadgen |
 | `loadgen_request_duration_seconds` | histogram | `loadgen_scenario` | loadgen |
@@ -314,7 +315,7 @@ file.
 |---|---|---|---|
 | snip | availability | 99.9% | a response with a 5xx status (4xx is the caller's fault) |
 | snip | latency | 99% | a request slower than 250ms at the server |
-| snip | journeys | 99.5% | a synthetic request that got a 5xx, failed on the network, or was shed; measured at the client |
+| snip | journeys | 99.5% | a synthetic request that got a 5xx, failed on the network, timed out, or was shed; measured at the client |
 | snip | uptime | 99.9% | a failed black-box probe of `/readyz` |
 | telemetry-pipeline | trace-delivery | 99.9% | a span the collector refused or failed to export |
 | telemetry-pipeline | metric-delivery | 99.9% | a metric point the collector refused or failed to export |
@@ -497,6 +498,9 @@ Settings, as environment variables for `docker compose`:
 | `CHAOS_LATENCY_MS` | `300` | Delay added to slowed store calls during a scheduled experiment. |
 | `TRACE_SAMPLE_RATIO` | `1.0` | Head sampling ratio for traces. |
 | `VERSION`, `COMMIT` | `2.0.0`, `local` | Built into the binary; reported as `service.version` and `vcs.ref.head.revision`. |
+
+The container health check calls `/readyz`, so Docker stops treating the process as healthy
+the moment it starts shutting down. `/healthz` only checks that the process can answer.
 
 Retention is 7 days for metrics (Prometheus) and logs (Loki).
 

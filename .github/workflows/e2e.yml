@@ -43,7 +43,7 @@ jobs:
       - name: docker compose up
         run: docker compose up -d --build --quiet-pull
       - name: smoke test
-        run: python3 scripts/smoke.py --wait 300
+        run: python3 scripts/smoke.py --wait 300 --strict
       - name: container status and logs
         if: failure()
         run: |

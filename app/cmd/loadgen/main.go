@@ -11,11 +11,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,19 +35,23 @@ import (
 	"github.com/sanjeev0120test/observability-platform/app/internal/telemetry"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = "none"
+)
 
 const scope = "github.com/sanjeev0120test/observability-platform/app/cmd/loadgen"
 
 // Bounded attribute keys for the synthetic-traffic metrics.
 const (
 	keyScenario = attribute.Key("loadgen.scenario") // redirect | create | stats | ...
-	keyOutcome  = attribute.Key("loadgen.outcome")  // ok | unexpected_status | server_error | network_error | shed
+	keyOutcome  = attribute.Key("loadgen.outcome")  // ok | unexpected_status | server_error | network_error | timeout | shed
 )
 
 type generator struct {
 	target string
 	client *http.Client
+	ops    *http.Client
 	log    *slog.Logger
 	tracer trace.Tracer
 
@@ -65,7 +71,7 @@ func main() {
 	rps := envFloat("RPS", 25)
 	chaosInterval := envDuration("CHAOS_INTERVAL", 0)
 	chaosSpec := map[string]any{
-		"error_rate":   envFloat("CHAOS_ERROR_RATE", 0.08),
+		"error_rate":   envFloat("CHAOS_ERROR_RATE", 0.02),
 		"latency_ms":   int(envFloat("CHAOS_LATENCY_MS", 300)),
 		"latency_rate": envFloat("CHAOS_LATENCY_RATE", 0.3),
 		"duration_s":   int(envDuration("CHAOS_DURATION", time.Minute).Seconds()),
@@ -74,7 +80,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	tel, err := telemetry.Setup(ctx, "loadgen", version)
+	tel, err := telemetry.Setup(ctx, "loadgen", version, attribute.String("vcs.ref.head.revision", commit))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "telemetry setup failed:", err)
 		os.Exit(1)
@@ -120,6 +126,9 @@ func main() {
 				return http.ErrUseLastResponse
 			},
 		},
+		// Readiness polls and chaos control are not user journeys. Keeping
+		// them off the instrumented client stops them diluting client latency.
+		ops: &http.Client{Timeout: 5 * time.Second},
 	}
 
 	g.waitReady(ctx)
@@ -135,7 +144,7 @@ func main() {
 
 func (g *generator) waitReady(ctx context.Context) {
 	for ctx.Err() == nil {
-		resp, err := g.client.Get(g.target + "/readyz")
+		resp, err := g.ops.Get(g.target + "/readyz")
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -272,9 +281,15 @@ func (g *generator) do(ctx context.Context, scenario, method, path string, body 
 		if ctx.Err() != nil {
 			return nil // shutting down
 		}
-		g.count(ctx, scenario, "network_error")
-		span.SetStatus(codes.Error, "network error")
-		g.log.ErrorContext(ctx, "synthetic request failed", "loadgen.scenario", scenario, "error", err.Error())
+		outcome := "network_error"
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			outcome = "timeout"
+		}
+		g.count(ctx, scenario, outcome)
+		span.SetStatus(codes.Error, outcome)
+		g.log.ErrorContext(ctx, "synthetic request failed", "loadgen.scenario", scenario, "error", err.Error(),
+			"loadgen.outcome", outcome)
 		return nil
 	}
 	defer resp.Body.Close()
@@ -311,7 +326,7 @@ func (g *generator) chaosLoop(ctx context.Context, every time.Duration, spec map
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			resp, err := g.client.Post(g.target+"/admin/chaos", "application/json", bytes.NewReader(body))
+			resp, err := g.ops.Post(g.target+"/admin/chaos", "application/json", bytes.NewReader(body))
 			if err != nil {
 				g.log.Error("could not start chaos experiment", "error", err.Error())
 				continue

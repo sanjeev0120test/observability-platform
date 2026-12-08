@@ -81,11 +81,11 @@ SLOS = [
     SLO(
         service="snip", name="journeys", tier="app", objective=0.995,
         title="99.5% of synthetic user journeys succeed, measured from the client",
-        description="A bad event is a synthetic request that got a 5xx, failed on the network or could "
-                    "not be sent because the service was too slow. This is the only SLI that sees "
-                    "failures the server never knew about.",
+        description="A bad event is a synthetic request that failed from the client's point of view: "
+                    "a 5xx, a dropped connection, a client timeout, or a request shed because the client "
+                    "was overloaded. This is the only SLI that sees failures the server never recorded.",
         errors='sum(rate(loadgen_requests_total{job="loadgen", '
-               'loadgen_outcome=~"server_error|network_error|shed"}[{w}]))',
+               'loadgen_outcome=~"server_error|network_error|timeout|shed"}[{w}]))',
         total='sum(rate(loadgen_requests_total{job="loadgen"}[{w}]))',
     ),
     SLO(

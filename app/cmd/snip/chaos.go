@@ -30,6 +30,7 @@ type Chaos struct {
 }
 
 const maxChaosDuration = 15 * time.Minute
+const maxChaosLatency = 30 * time.Second
 
 func (c *Chaos) Set(spec ChaosSpec) ChaosState {
 	d := time.Duration(spec.DurationS) * time.Second
@@ -39,9 +40,13 @@ func (c *Chaos) Set(spec ChaosSpec) ChaosState {
 	if d > maxChaosDuration {
 		d = maxChaosDuration
 	}
+	latency := time.Duration(max(spec.LatencyMS, 0)) * time.Millisecond
+	if latency > maxChaosLatency {
+		latency = maxChaosLatency
+	}
 	s := ChaosState{
 		ErrorRate:   clamp01(spec.ErrorRate),
-		Latency:     time.Duration(max(spec.LatencyMS, 0)) * time.Millisecond,
+		Latency:     latency,
 		LatencyRate: clamp01(spec.LatencyRate),
 		Until:       time.Now().Add(d),
 	}

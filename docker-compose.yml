@@ -176,6 +176,9 @@ services:
       GF_NEWS_NEWS_FEED_ENABLED: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/home/sre-home.json
       GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 5s
+      # Stats totals (dashboard and datasource counts) default to a 10 minute
+      # refresh, which leaves the Grafana dashboard empty after a start.
+      GF_METRICS_INTERVAL_SECONDS: "15"
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro

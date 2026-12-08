@@ -1508,7 +1508,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (op, result) (rate(tempo_query_frontend_queries_total{job=\"tempo\"}[$__rate_interval]))",
+          "expr": "sum by (op, result) (rate(tempo_query_frontend_queries_total{job=\"tempo\"}[$__rate_interval])) or on() vector(0)",
           "legendFormat": "{{op}} {{result}}",
           "editorMode": "code",
           "range": true,

@@ -55,8 +55,10 @@ func registerProcessMetrics(m metric.Meter) error {
 		if rss, ok := residentBytes(); ok {
 			o.ObserveInt64(mem, rss)
 		}
-		if n, ok := openFDs(); ok {
-			o.ObserveInt64(fds, n)
+		if n, ok := openFDs(); ok && n > 0 {
+			// The directory fd used to list /proc/self/fd is included in the
+			// count. It is not a descriptor the process is holding open.
+			o.ObserveInt64(fds, n-1)
 		}
 		if n, ok := fdSoftLimit(); ok {
 			o.ObserveInt64(fdLimit, n)

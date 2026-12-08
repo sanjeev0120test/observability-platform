@@ -196,8 +196,8 @@ flat under steady load). **Capacity & Saturation** for the link store and its fo
   `goroutine`, `service_name="snip"`) to see where they are parked. It is almost always a
   missing timeout or an unclosed response body.
 * File descriptors: usually the same leak seen from the other side.
-* Store near capacity: at 100,000 links, creation fails with 507. Raise the limit or expire
-  old links.
+* Store near capacity: the alert compares `snip_links_stored` with `snip_links_limit`. At the
+  limit, creation fails with 507. Raise the limit or expire old links.
 
 ---
 

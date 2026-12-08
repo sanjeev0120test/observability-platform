@@ -229,6 +229,41 @@ tests:
               dashboard_url: http://localhost:3000/d/host
 
   # ------------------------------------------------------------------------
+  - name: client disconnects recorded as 499 do not burn availability
+    interval: 15s
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="200"}'
+        values: '0+750x240'
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="499"}'
+        values: '0+750x240'
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate5m{service="snip", slo="availability"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'slo:sli_error:ratio_rate5m{service="snip", slo="availability", tier="app"}'
+            value: 0
+
+  # ------------------------------------------------------------------------
+  - name: the link store pages off the exported limit
+    interval: 15s
+    input_series:
+      - series: 'snip_links_stored{job="snip", instance="a"}'
+        values: '90x80'
+      - series: 'snip_links_limit{job="snip", instance="a"}'
+        values: '100x80'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: SnipStoreNearCapacity, exp_alerts: []}
+      - eval_time: 15m
+        alertname: SnipStoreNearCapacity
+        exp_alerts:
+          - exp_labels: {severity: ticket, service: snip, tier: app}
+            exp_annotations:
+              summary: "The link store is 90% full"
+              description: "At the limit, link creation fails with 507. The limit is snip_links_limit, not a fixed number. See the capacity dashboard for the forecast."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
+              dashboard_url: http://localhost:3000/d/capacity
+
+  # ------------------------------------------------------------------------
   - name: the watchdog always fires
     interval: 15s
     input_series: []

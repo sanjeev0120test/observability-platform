@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -26,6 +30,8 @@ type testEnv struct {
 	srv    *httptest.Server
 	reader *sdkmetric.ManualReader
 	spans  *tracetest.SpanRecorder
+	tp     trace.TracerProvider
+	mp     metric.MeterProvider
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -42,7 +48,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	srv := httptest.NewServer(app.Routes())
 	t.Cleanup(srv.Close)
-	return &testEnv{app: app, srv: srv, reader: reader, spans: spans}
+	return &testEnv{app: app, srv: srv, reader: reader, spans: spans, tp: tp, mp: mp}
 }
 
 func newTestServer(t *testing.T) (*App, *httptest.Server) {
@@ -337,7 +343,9 @@ func TestPanicIsRecoveredAndCounted(t *testing.T) {
 	env := newTestEnv(t)
 	api := http.NewServeMux()
 	api.HandleFunc("GET /boom", func(http.ResponseWriter, *http.Request) { panic("boom") })
-	srv := httptest.NewServer(env.app.observe(api))
+	handler := otelhttp.NewHandler(env.app.observe(api), "snip",
+		otelhttp.WithTracerProvider(env.tp), otelhttp.WithMeterProvider(env.mp))
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	if resp, _ := get(t, srv.URL+"/boom"); resp.StatusCode != http.StatusInternalServerError {
@@ -345,6 +353,22 @@ func TestPanicIsRecoveredAndCounted(t *testing.T) {
 	}
 	if got := env.value(t, "snip.http.panics", nil); got != 1 {
 		t.Fatalf("snip.http.panics = %v, want 1", got)
+	}
+	var found bool
+	for _, s := range env.spans.Ended() {
+		if s.Name() != "GET /boom" {
+			continue
+		}
+		found = true
+		if s.Status().Code != codes.Error {
+			t.Errorf("span status %s, want error", s.Status().Code)
+		}
+		if len(s.Events()) == 0 {
+			t.Error("panic was not recorded as a span event")
+		}
+	}
+	if !found {
+		t.Fatal("no server span for the panic")
 	}
 }
 
@@ -356,4 +380,118 @@ func TestShortCodeIsDeterministic(t *testing.T) {
 	if shortCode("https://example.com", 1) == a {
 		t.Fatal("salt did not change the code")
 	}
+}
+
+func TestRootRouteIsSlash(t *testing.T) {
+	env := newTestEnv(t)
+	resp, _ := get(t, env.srv.URL+"/")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("missing nosniff header")
+	}
+	if got := env.value(t, "http.server.request.duration", map[string]string{"http.route": "/{$}"}); got != 1 {
+		t.Fatalf("root route samples = %v", got)
+	}
+}
+
+func TestOperationalEndpointsAreNotMeasured(t *testing.T) {
+	env := newTestEnv(t)
+	for _, path := range []string{"/healthz", "/readyz", "/admin/chaos"} {
+		if resp, _ := get(t, env.srv.URL+path); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d", path, resp.StatusCode)
+		}
+	}
+	if pts := env.collect(t, "http.server.request.duration"); len(pts) != 0 {
+		t.Fatalf("operational requests were measured: %+v", pts)
+	}
+}
+
+func TestOversizedBodyIsItsOwnReason(t *testing.T) {
+	env := newTestEnv(t)
+	resp, _ := create(t, env.srv, `{"url":"`+strings.Repeat("a", 9000)+`"}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if got := env.value(t, "snip.url.validation.failures", map[string]string{"snip.validation.reason": "body_too_large"}); got != 1 {
+		t.Fatalf("body_too_large = %v", got)
+	}
+}
+
+func TestLimitsAreExported(t *testing.T) {
+	env := newTestEnv(t)
+	if got := env.value(t, "snip.links.limit", nil); got != 100_000 {
+		t.Fatalf("link limit %v", got)
+	}
+	if got := env.value(t, "snip.cache.limit", nil); got != 5000 {
+		t.Fatalf("cache limit %v", got)
+	}
+}
+
+func TestStoreFullReturns507(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.store.maxLinks = 1
+	if resp, _ := create(t, env.srv, `{"url":"https://example.com/one"}`); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first create: %d", resp.StatusCode)
+	}
+	resp, body := createBody(t, env.srv, `{"url":"https://example.com/two"}`)
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("second create: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestCacheReplaceDoesNotEvictAndExpiryDrops(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.app.cache
+	c.limit = 1
+	c.ttl = time.Hour
+	c.set("a", "https://a.example")
+	c.set("a", "https://b.example")
+	if got, ok := c.peek("a"); !ok || got != "https://b.example" || c.Len() != 1 {
+		t.Fatalf("replace: %q ok=%v len=%d", got, ok, c.Len())
+	}
+	c.ttl = time.Millisecond
+	c.set("a", "https://c.example")
+	time.Sleep(5 * time.Millisecond)
+	if c.Len() != 0 {
+		t.Fatalf("expired entry still counted: %d", c.Len())
+	}
+}
+
+func TestChaosLatencyIsCapped(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.app.chaos.Set(ChaosSpec{LatencyMS: 999999, LatencyRate: 1, DurationS: 30, ErrorRate: 2})
+	if s.Latency != maxChaosLatency || s.ErrorRate != 1 {
+		t.Fatalf("latency %s error rate %v", s.Latency, s.ErrorRate)
+	}
+}
+
+func TestConcurrentRedirectsShareOneStoreRead(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.store.baseLatency = 150 * time.Millisecond
+	_, link := create(t, env.srv, `{"url":"https://example.com/shared"}`)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			get(t, env.srv.URL+"/r/"+link.Code)
+		}()
+	}
+	wg.Wait()
+	if got := env.value(t, "db.client.operation.duration", map[string]string{"db.operation.name": "get", "snip.store.result": "ok"}); got != 1 {
+		t.Fatalf("store gets = %v, want 1", got)
+	}
+}
+
+func createBody(t *testing.T, srv *httptest.Server, body string) (*http.Response, string) {
+	t.Helper()
+	resp, err := http.Post(srv.URL+"/api/v1/links", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp, string(b)
 }
