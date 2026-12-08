@@ -1104,7 +1104,8 @@
             "lastNotNull"
           ],
           "fields": "",
-          "values": false
+          "values": true,
+          "limit": 25
         },
         "orientation": "horizontal",
         "displayMode": "gradient",
@@ -1172,7 +1173,8 @@
             "lastNotNull"
           ],
           "fields": "",
-          "values": false
+          "values": true,
+          "limit": 25
         },
         "orientation": "horizontal",
         "displayMode": "gradient",

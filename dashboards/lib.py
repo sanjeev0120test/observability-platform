@@ -142,7 +142,10 @@ def _defaults(unit, thr=None, decimals=None, min_=None, max_=None, mappings=(), 
 
 def timeseries(title, targets, unit="short", desc="", stack=False, bars=False, fill=12, min_=0, max_=None,
                decimals=None, legend="table", calcs=("mean", "max", "lastNotNull"), thr=None,
-               thr_style="off", overrides=(), log=False, palette=True):
+               thr_style="off", overrides=(), log=False, palette=True, soft_max=None):
+    """soft_max keeps the axis sensible when every value is zero (Grafana
+    would otherwise fall back to a 0-100 range, i.e. 10000% for ratios)."""
+    extra = {"axisSoftMax": soft_max} if soft_max is not None else {}
     defaults = _defaults(
         unit, thr, decimals, min_, max_,
         drawStyle="bars" if bars else "line",
@@ -157,6 +160,7 @@ def timeseries(title, targets, unit="short", desc="", stack=False, bars=False, f
         thresholdsStyle={"mode": thr_style},
         scaleDistribution={"type": "log", "log": 10} if log else {"type": "linear"},
         axisBorderShow=False,
+        **extra,
     )
     defaults["color"] = {"mode": "palette-classic" if palette else "thresholds"}
     return _panel(
@@ -204,14 +208,20 @@ def gauge(title, targets, unit="percentunit", desc="", thr=None, min_=0, max_=1,
 
 
 def bargauge(title, targets, unit="short", desc="", thr=None, decimals=None, colour_mode="continuous-BlPu",
-             overrides=(), no_value=None):
+             overrides=(), no_value=None, rows=False):
+    """rows=True draws one bar per result row. Use it for instant queries that
+    return a single table frame (Loki topk), which would otherwise be reduced
+    to one bar."""
     defaults = _defaults(unit, thr, decimals, min_=0, no_value=no_value)
     defaults["color"] = {"mode": colour_mode}
+    reduce = {"calcs": ["lastNotNull"], "fields": "", "values": rows}
+    if rows:
+        reduce["limit"] = 25
     return _panel(
         "bargauge", title, targets, desc,
         fieldConfig={"defaults": defaults, "overrides": list(overrides)},
         options={
-            "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+            "reduceOptions": reduce,
             "orientation": "horizontal",
             "displayMode": "gradient",
             "valueMode": "color",

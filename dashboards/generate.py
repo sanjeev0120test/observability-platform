@@ -99,7 +99,7 @@ def command_center():
              " / sum by (route) (rate(http_requests_total{<R>}[<ri>]))", "{{route}}")],
         "percentunit", "Fraction of requests failing. The dashed line is the 0.1% the availability SLO allows.",
         thr=thresholds((None, "transparent"), (0.001, RED)), thr_style="dashed",
-        overrides=[color("all routes", RED)], decimals=2), 8, 8)
+        overrides=[color("all routes", RED)], decimals=2, soft_max=0.005), 8, 8)
     d.add(timeseries("Latency percentiles", [
         prom(quantile(0.5), "p50"), prom(quantile(0.9), "p90"),
         prom(quantile(0.99), "p99", exemplar=True), prom(quantile(0.999), "p99.9")],
@@ -195,7 +195,8 @@ SLOS = [
      "err_range": AVAIL_ERR_RANGE,
      "burndown": ('1 - ((sum(http_requests_total{<APP>, status=~"5.."}) or vector(0))'
                   ' - (sum(http_requests_total{<APP>, status=~"5.."} @ start()) or vector(0)))'
-                  " / (sum(http_requests_total{<APP>}) - sum(http_requests_total{<APP>} @ start())) / 0.001"),
+                  " / (sum(http_requests_total{<APP>})"
+                  " - (sum(http_requests_total{<APP>} @ start()) or vector(0))) / 0.001"),
      "bad_title": "Failed requests by route and status",
      "bad": [prom('sum by (route, status) (rate(http_requests_total{<APP>, status=~"5.."}[<ri>]))',
                   "{{route}} {{status}}")]},
@@ -203,10 +204,10 @@ SLOS = [
      "err_range": LATENCY_ERR_RANGE,
      "burndown": ('1 - ((sum(http_request_duration_seconds_count{<APP>})'
                   ' - sum(http_request_duration_seconds_bucket{<APP>, le="0.25"}))'
-                  ' - (sum(http_request_duration_seconds_count{<APP>} @ start())'
-                  ' - sum(http_request_duration_seconds_bucket{<APP>, le="0.25"} @ start())))'
+                  ' - ((sum(http_request_duration_seconds_count{<APP>} @ start()) or vector(0))'
+                  ' - (sum(http_request_duration_seconds_bucket{<APP>, le="0.25"} @ start()) or vector(0))))'
                   " / (sum(http_request_duration_seconds_count{<APP>})"
-                  " - sum(http_request_duration_seconds_count{<APP>} @ start())) / 0.01"),
+                  " - (sum(http_request_duration_seconds_count{<APP>} @ start()) or vector(0))) / 0.01"),
      "bad_title": "Slow requests (>250ms) by route",
      "bad": [prom("sum by (route) (rate(http_request_duration_seconds_count{<APP>}[<ri>]))"
                   ' - sum by (route) (rate(http_request_duration_seconds_bucket{<APP>, le="0.25"}[<ri>]))',
@@ -255,8 +256,11 @@ def slo():
         hide=("Time", "Value", "__name__", "cluster", "environment", "instance", "job", "tier"),
         merge=False), 14, 9)
     d.add(state_timeline("Alert history", [
-        prom('max by (alertname, slo) (ALERTS{alertstate="firing"})', "{{alertname}} {{slo}}")],
-        value_map({"1": ("firing", RED)}),
+        # The fallback series keeps the panel readable when nothing has fired.
+        prom('max by (alertname, slo) (ALERTS{alertstate="firing"})'
+             ' or on() label_replace(vector(0), "alertname", "no alerts firing", "", "")',
+             "{{alertname}} {{slo}}")],
+        value_map({"1": ("firing", RED), "0": ("ok", GREEN)}),
         "When each alert was firing. Compare with the burn-rate charts below to judge whether alerts "
         "fire early enough and clear quickly enough."), 24, 5)
 
@@ -283,7 +287,7 @@ def slo():
             "suffix:x", "Short windows react quickly, long windows show significance. Paging thresholds "
                         "are drawn at 6x and 14.4x; 1x is the sustainable rate.",
             thr=thresholds((None, "transparent"), (1, YELLOW), (6, ORANGE), (14.4, RED)), thr_style="dashed",
-            decimals=2), 12, 8)
+            decimals=2, soft_max=2), 12, 8)
         d.add(timeseries("Error budget burn-down (selected range)", [prom(s["burndown"], "budget left")],
                          "percentunit",
                          "Budget remaining since the start of the selected time range, as if that range "
@@ -368,7 +372,7 @@ def logs_dashboard():
              '{service=~"snip|loadgen", level=~"warn|error"} | json | __error__="" [$__range])))',
              "{{service}} {{level}}: {{msg}} {{error}}", instant=True)],
         "short", "What the application is complaining about most over the selected time range.",
-        decimals=0, no_value="0"), 8, 7)
+        decimals=0, no_value="0", rows=True), 8, 7)
 
     d.row("Log lines")
     d.add(logs("Logs", sel, "Filtered by the variables at the top. Expand a line for parsed fields and "
@@ -579,12 +583,12 @@ def business():
         'topk(10, sum by (path) (count_over_time({service="snip"} | json | msg="http request" '
         '| route="/r/{code}" | status="302" [$__range])))', "{{path}}", instant=True)],
         "short", "Top links by redirects over the selected time range. The short code is unbounded, so "
-                 "it is a log field rather than a metric label.", decimals=0, no_value="0"), 12, 9)
+                 "it is a log field rather than a metric label.", decimals=0, no_value="0", rows=True), 12, 9)
     d.add(bargauge("Most shortened destinations", [loki(
         'topk(10, sum by (target_host) (count_over_time({service="snip"} | json | msg="link created" '
         "[$__range])))", "{{target_host}}", instant=True)],
         "short", "Which sites people are creating links to.", decimals=0, colour_mode="continuous-GrYlRd",
-        no_value="0"), 12, 9)
+        no_value="0", rows=True), 12, 9)
     return d
 
 

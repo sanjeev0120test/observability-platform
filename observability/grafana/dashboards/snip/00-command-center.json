@@ -971,7 +971,8 @@
             "scaleDistribution": {
               "type": "linear"
             },
-            "axisBorderShow": false
+            "axisBorderShow": false,
+            "axisSoftMax": 0.005
           },
           "color": {
             "mode": "palette-classic"

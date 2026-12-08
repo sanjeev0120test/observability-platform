@@ -19,7 +19,10 @@ datasources:
     jsonData:
       httpMethod: POST
       prometheusType: Prometheus
-      timeInterval: 5s              # = scrape_interval, so $__rate_interval is correct
+      # Scrapes are every 5s. Declaring 15s makes $__rate_interval one minute,
+      # so rate() tolerates a few missed scrapes (common on a busy laptop)
+      # instead of drawing gaps.
+      timeInterval: 15s
       manageAlerts: true
       alertmanagerUid: alertmanager
       exemplarTraceIdDestinations:

@@ -383,7 +383,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (alertname, slo) (ALERTS{alertstate=\"firing\"})",
+          "expr": "max by (alertname, slo) (ALERTS{alertstate=\"firing\"}) or on() label_replace(vector(0), \"alertname\", \"no alerts firing\", \"\", \"\")",
           "legendFormat": "{{alertname}} {{slo}}",
           "editorMode": "code",
           "range": true,
@@ -405,6 +405,11 @@
                   "text": "firing",
                   "color": "red",
                   "index": 0
+                },
+                "0": {
+                  "text": "ok",
+                  "color": "green",
+                  "index": 1
                 }
               }
             }
@@ -1065,7 +1070,8 @@
             "scaleDistribution": {
               "type": "linear"
             },
-            "axisBorderShow": false
+            "axisBorderShow": false,
+            "axisSoftMax": 2
           },
           "color": {
             "mode": "palette-classic"
@@ -1107,7 +1113,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "1 - ((sum(http_requests_total{job=\"snip\", status=~\"5..\"}) or vector(0)) - (sum(http_requests_total{job=\"snip\", status=~\"5..\"} @ start()) or vector(0))) / (sum(http_requests_total{job=\"snip\"}) - sum(http_requests_total{job=\"snip\"} @ start())) / 0.001",
+          "expr": "1 - ((sum(http_requests_total{job=\"snip\", status=~\"5..\"}) or vector(0)) - (sum(http_requests_total{job=\"snip\", status=~\"5..\"} @ start()) or vector(0))) / (sum(http_requests_total{job=\"snip\"}) - (sum(http_requests_total{job=\"snip\"} @ start()) or vector(0))) / 0.001",
           "legendFormat": "budget left",
           "editorMode": "code",
           "range": true,
@@ -2062,7 +2068,8 @@
             "scaleDistribution": {
               "type": "linear"
             },
-            "axisBorderShow": false
+            "axisBorderShow": false,
+            "axisSoftMax": 2
           },
           "color": {
             "mode": "palette-classic"
@@ -2104,7 +2111,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "1 - ((sum(http_request_duration_seconds_count{job=\"snip\"}) - sum(http_request_duration_seconds_bucket{job=\"snip\", le=\"0.25\"})) - (sum(http_request_duration_seconds_count{job=\"snip\"} @ start()) - sum(http_request_duration_seconds_bucket{job=\"snip\", le=\"0.25\"} @ start()))) / (sum(http_request_duration_seconds_count{job=\"snip\"}) - sum(http_request_duration_seconds_count{job=\"snip\"} @ start())) / 0.01",
+          "expr": "1 - ((sum(http_request_duration_seconds_count{job=\"snip\"}) - sum(http_request_duration_seconds_bucket{job=\"snip\", le=\"0.25\"})) - ((sum(http_request_duration_seconds_count{job=\"snip\"} @ start()) or vector(0)) - (sum(http_request_duration_seconds_bucket{job=\"snip\", le=\"0.25\"} @ start()) or vector(0)))) / (sum(http_request_duration_seconds_count{job=\"snip\"}) - (sum(http_request_duration_seconds_count{job=\"snip\"} @ start()) or vector(0))) / 0.01",
           "legendFormat": "budget left",
           "editorMode": "code",
           "range": true,
