@@ -34,10 +34,16 @@ jobs:
           cache-dependency-path: app/go.sum
       - name: gofmt
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
-      - run: go vet ./...
-      # Includes the telemetry contract test: metric names, attributes,
+      # vet and the race-instrumented tests each compile the whole dependency
+      # tree; running them side by side halves the job on a cold cache. The
+      # tests include the telemetry contract: metric names, attributes,
       # cardinality bounds and span names are part of the service's API.
-      - run: go test -race -count=1 ./...
+      - name: go vet and go test -race
+        run: |
+          go vet ./... &
+          vet=$!
+          go test -race -count=1 ./...
+          wait "$vet"
       - run: go build ./...
 
   generated:
