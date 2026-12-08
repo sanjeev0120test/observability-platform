@@ -33,6 +33,7 @@ type metrics struct {
 	validationFailures metric.Int64Counter
 	cacheRequests      metric.Int64Counter
 	storeDuration      metric.Float64Histogram
+	requestSize        metric.Int64Histogram
 }
 
 func newMetrics(m metric.Meter) (*metrics, error) {
@@ -83,6 +84,12 @@ func newMetrics(m metric.Meter) (*metrics, error) {
 		metric.WithDescription("Duration of store operations.")); err != nil {
 		return nil, err
 	}
+	if mt.requestSize, err = m.Int64Histogram("http.server.request.body.size",
+		metric.WithUnit("By"),
+		metric.WithDescription("Size of HTTP server request bodies, when the client declared one."),
+		metric.WithExplicitBucketBoundaries(256, 1024, 4096, 8192)); err != nil {
+		return nil, err
+	}
 	return &mt, nil
 }
 
@@ -116,10 +123,22 @@ func registerGauges(m metric.Meter, store *Store, cache *cache, chaos *Chaos) er
 	if err != nil {
 		return err
 	}
+	linkLimit, err := m.Int64ObservableGauge("snip.links.limit",
+		metric.WithUnit("{link}"), metric.WithDescription("Maximum number of links the store will hold."))
+	if err != nil {
+		return err
+	}
+	cacheLimit, err := m.Int64ObservableGauge("snip.cache.limit",
+		metric.WithUnit("{entry}"), metric.WithDescription("Maximum number of entries the redirect cache will hold."))
+	if err != nil {
+		return err
+	}
 
 	_, err = m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		o.ObserveInt64(stored, int64(store.Len()))
 		o.ObserveInt64(entries, int64(cache.Len()))
+		o.ObserveInt64(linkLimit, int64(store.Limit()))
+		o.ObserveInt64(cacheLimit, int64(cache.Limit()))
 		c := chaos.Current()
 		if c.Active {
 			o.ObserveInt64(active, 1)
@@ -129,6 +148,6 @@ func registerGauges(m metric.Meter, store *Store, cache *cache, chaos *Chaos) er
 		o.ObserveFloat64(errorRate, c.ErrorRate)
 		o.ObserveFloat64(latency, c.Latency.Seconds())
 		return nil
-	}, stored, entries, active, errorRate, latency)
+	}, stored, entries, active, errorRate, latency, linkLimit, cacheLimit)
 	return err
 }

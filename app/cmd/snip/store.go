@@ -62,6 +62,9 @@ func NewStore(maxLinks int, baseLatency time.Duration, failureRate float64, chao
 	}
 }
 
+// Limit is the maximum number of links the store holds.
+func (s *Store) Limit() int { return s.maxLinks }
+
 // Len returns the number of stored links.
 func (s *Store) Len() int {
 	s.mu.RLock()
@@ -201,7 +204,7 @@ func (s *Store) simulate(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	if p := chaos.ErrorRate + s.failureRate; p > 0 && rand.Float64() < p {
+	if p := min(chaos.ErrorRate+s.failureRate, 1); p > 0 && rand.Float64() < p {
 		return ErrUnavailable
 	}
 	return nil
@@ -246,28 +249,43 @@ func newCache(ttl time.Duration, limit int, m *metrics) *cache {
 	return &cache{ttl: ttl, limit: limit, items: make(map[string]cacheItem), m: m}
 }
 
-// Len returns the number of cached entries.
+// Len returns the number of unexpired entries, dropping expired ones.
 func (c *cache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
+	for k, it := range c.items {
+		if !now.Before(it.expires) {
+			delete(c.items, k)
+		}
+	}
 	return len(c.items)
 }
 
-func (c *cache) get(ctx context.Context, code string) (string, bool) {
-	c.mu.Lock()
-	it, ok := c.items[code]
-	fresh := ok && time.Now().Before(it.expires)
-	if ok && !fresh {
-		delete(c.items, code)
-	}
-	c.mu.Unlock()
+// Limit is the maximum number of entries the cache holds.
+func (c *cache) Limit() int { return c.limit }
 
-	if fresh {
+func (c *cache) get(ctx context.Context, code string) (string, bool) {
+	if url, ok := c.peek(code); ok {
 		c.m.cacheRequests.Add(ctx, 1, cacheHit)
-		return it.url, true
+		return url, true
 	}
 	c.m.cacheRequests.Add(ctx, 1, cacheMiss)
 	return "", false
+}
+
+// peek reports a fresh entry without counting the lookup.
+func (c *cache) peek(code string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it, ok := c.items[code]
+	if !ok || !time.Now().Before(it.expires) {
+		if ok {
+			delete(c.items, code)
+		}
+		return "", false
+	}
+	return it.url, true
 }
 
 func (c *cache) set(code, url string) {
@@ -276,11 +294,19 @@ func (c *cache) set(code, url string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) >= c.limit {
-		for k := range c.items { // evict an arbitrary entry
-			delete(c.items, k)
-			break
+	now := time.Now()
+	if _, exists := c.items[code]; !exists && len(c.items) >= c.limit {
+		for k, it := range c.items {
+			if !now.Before(it.expires) {
+				delete(c.items, k)
+			}
+		}
+		if len(c.items) >= c.limit {
+			for k := range c.items {
+				delete(c.items, k)
+				break
+			}
 		}
 	}
-	c.items[code] = cacheItem{url: url, expires: time.Now().Add(c.ttl)}
+	c.items[code] = cacheItem{url: url, expires: now.Add(c.ttl)}
 }

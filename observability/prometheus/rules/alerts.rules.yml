@@ -54,7 +54,12 @@ groups:
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#handler-panics
           dashboard_url: http://localhost:3000/d/snip-errors
       - alert: SnipCrashLooping
-        expr: resets(process_uptime_seconds{job="snip"}[15m]) > 2
+        # resets() counts a drop in the uptime gauge. A stepping host clock
+        # drops it too, so suppress the page while the clock itself is unstable.
+        expr: |
+          resets(process_uptime_seconds{job="snip"}[15m]) > 2
+          unless on ()
+          (changes(node_boot_time_seconds{job="node"}[15m]) > 2)
         labels: {severity: page, service: snip, tier: app}
         annotations:
           summary: "snip restarted {{ $value | humanize }} times in 15 minutes"
@@ -102,12 +107,13 @@ groups:
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
           dashboard_url: http://localhost:3000/d/snip-runtime
       - alert: SnipStoreNearCapacity
-        expr: snip_links_stored{job="snip"} > 80000
+        expr: |
+          max(snip_links_stored{job="snip"}) / max(snip_links_limit{job="snip"}) > 0.8
         for: 10m
         labels: {severity: ticket, service: snip, tier: app}
         annotations:
-          summary: "The link store holds {{ $value | humanize }} of 100k links"
-          description: "At the limit, link creation fails with 507. See the capacity dashboard for the forecast."
+          summary: "The link store is {{ $value | humanizePercentage }} full"
+          description: "At the limit, link creation fails with 507. The limit is snip_links_limit, not a fixed number. See the capacity dashboard for the forecast."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
           dashboard_url: http://localhost:3000/d/capacity
 

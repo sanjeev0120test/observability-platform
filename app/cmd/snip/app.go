@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -49,6 +51,7 @@ type App struct {
 	cache  *cache
 	tracer trace.Tracer
 	ready  atomic.Bool
+	sf     flightGroup
 }
 
 // NewApp wires the service to the given telemetry providers. Providers are
@@ -116,6 +119,10 @@ func (a *App) Routes() http.Handler {
 		otelhttp.WithMeterProvider(a.mp),
 	)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Applied here so operational endpoints get them too. observe()
+		// runs after otelhttp has already started the span.
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if _, pattern := ops.Handler(r); pattern != "" {
 			ops.ServeHTTP(w, r)
 			return
@@ -148,6 +155,10 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer
+// (flushes, deadlines, hijacking) through the wrapper.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // observe runs inside the otelhttp handler and adds what that instrumentation
 // does not provide: the in-flight gauge, panic recovery, a response-size
 // histogram and one access-log record per request carrying the same trace
@@ -174,7 +185,11 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 			defer func() {
 				if rec := recover(); rec != nil {
 					a.m.panics.Add(ctx, 1)
-					a.log.ErrorContext(ctx, "handler panic", "panic", fmt.Sprint(rec))
+					err := fmt.Errorf("panic: %v", rec)
+					span.RecordError(err)
+					span.SetStatus(codes.Error, "panic")
+					span.SetAttributes(keyErrorType.String("panic"))
+					a.log.ErrorContext(ctx, "handler panic", "panic", err.Error())
 					a.fail(rw, http.StatusInternalServerError, "panic", "internal error")
 				}
 			}()
@@ -192,6 +207,9 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 			// with it, but leaves the span attribute to the application.
 			span.SetAttributes(attribute.String("http.route", route))
 		}
+		// 5xx is a server failure. 499 is a client disconnect: it is not a
+		// 5xx and must not be marked as one (otelhttp treats only >= 500
+		// as an error, and 499 is below that).
 		if rw.errCode != "" && rw.status >= 500 {
 			span.SetAttributes(keyErrorType.String(rw.errCode))
 		}
@@ -202,6 +220,9 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 		}
 		if route != "" {
 			sizeAttrs = append(sizeAttrs, attribute.String("http.route", route))
+		}
+		if r.ContentLength > 0 {
+			a.m.requestSize.Record(ctx, r.ContentLength, metric.WithAttributes(sizeAttrs...))
 		}
 		a.m.responseSize.Record(ctx, int64(rw.bytes), metric.WithAttributes(sizeAttrs...))
 
@@ -232,7 +253,9 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 }
 
 // routeOf strips the method from a ServeMux pattern ("GET /r/{code}" ->
-// "/r/{code}"). It returns "" when no route matched.
+// "/r/{code}"). It returns "" when no route matched. The root pattern is
+// kept as "/{$}", which is the pattern Go uses to match only "/", so the
+// span attribute and the metric label stay the same value.
 func routeOf(pattern string) string {
 	if i := strings.IndexByte(pattern, '/'); i >= 0 {
 		return pattern[i:]
@@ -270,8 +293,13 @@ func (a *App) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.m.validationFailures.Add(ctx, 1, metric.WithAttributes(keyValidationReason.String("invalid_json")))
-		a.fail(w, http.StatusBadRequest, "invalid_json", `body must be JSON like {"url": "https://example.com"}`)
+		reason := "invalid_json"
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			reason = "body_too_large"
+		}
+		a.m.validationFailures.Add(ctx, 1, metric.WithAttributes(keyValidationReason.String(reason)))
+		a.fail(w, http.StatusBadRequest, reason, `body must be JSON like {"url": "https://example.com"}`)
 		return
 	}
 	target, reason := validateURL(req.URL)
@@ -317,28 +345,61 @@ var (
 func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	code := r.PathValue("code")
+	span := trace.SpanFromContext(ctx)
 	// The short code is high-cardinality, so it goes on the span, not a metric.
-	trace.SpanFromContext(ctx).SetAttributes(attribute.String("snip.code", code))
+	span.SetAttributes(attribute.String("snip.code", code))
+	if a.chaos.Current().Active {
+		span.SetAttributes(attribute.Bool("snip.chaos.active", true))
+	}
 
-	target, ok := a.cache.get(ctx, code)
-	if !ok {
-		link, err := a.store.Get(ctx, code)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				a.m.redirects.Add(ctx, 1, redirectMiss)
-			} else {
-				a.m.redirects.Add(ctx, 1, redirectError)
-			}
-			a.storeError(w, r, "get", err)
-			return
+	target, hit, err := a.resolve(ctx, code)
+	if hit {
+		span.SetAttributes(keyCacheResult.String("hit"))
+	} else {
+		span.SetAttributes(keyCacheResult.String("miss"))
+	}
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			a.m.redirects.Add(ctx, 1, redirectMiss)
+		} else {
+			a.m.redirects.Add(ctx, 1, redirectError)
 		}
-		target = link.URL
-		a.cache.set(code, target)
+		a.storeError(w, r, "get", err)
+		return
 	}
 	a.store.Hit(code)
 	a.m.redirects.Add(ctx, 1, redirectHit)
 	a.log.DebugContext(ctx, "redirect", "snip.code", code)
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// resolve returns the target URL for code. Concurrent misses for the same
+// code share one store read, and one caller's cancellation does not fail
+// the others.
+func (a *App) resolve(ctx context.Context, code string) (string, bool, error) {
+	if target, ok := a.cache.get(ctx, code); ok {
+		return target, true, nil
+	}
+	v, err := a.sf.do(code, func() (string, error) {
+		if target, ok := a.cache.peek(code); ok {
+			return target, nil
+		}
+		link, err := a.store.Get(context.WithoutCancel(ctx), code)
+		if err != nil {
+			return "", err
+		}
+		a.cache.set(code, link.URL)
+		return link.URL, nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	// A miss was already counted. peek-hit inside the flight is still a miss
+	// for this request: it did not find the entry on its own lookup.
+	return v, false, nil
 }
 
 // storeError maps a store failure to an HTTP response. Only genuine
@@ -423,6 +484,7 @@ func validateURL(raw string) (string, string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -434,4 +496,39 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// flightGroup runs one call per key at a time and shares the result.
+type flightGroup struct {
+	mu sync.Mutex
+	m  map[string]*flight
+}
+
+type flight struct {
+	done chan struct{}
+	val  string
+	err  error
+}
+
+func (g *flightGroup) do(key string, fn func() (string, error)) (string, error) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = map[string]*flight{}
+	}
+	if f, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		<-f.done
+		return f.val, f.err
+	}
+	f := &flight{done: make(chan struct{})}
+	g.m[key] = f
+	g.mu.Unlock()
+
+	f.val, f.err = fn()
+	close(f.done)
+
+	g.mu.Lock()
+	delete(g.m, key)
+	g.mu.Unlock()
+	return f.val, f.err
 }

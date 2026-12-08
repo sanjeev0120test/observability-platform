@@ -120,7 +120,7 @@ func pprofMux() http.Handler {
 // curl in the (distroless) image.
 func probe(addr string) int {
 	c := http.Client{Timeout: 2 * time.Second}
-	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1%s/healthz", addr))
+	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1%s/readyz", addr))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

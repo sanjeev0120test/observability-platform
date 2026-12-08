@@ -499,7 +499,8 @@ def tempo():
         _p(0.99, "tempo_request_duration_seconds", f'{j}, route!~"/tempopb.BackendScheduler/.*"', "le, route"),
         "{{route}}")], "s", "99th percentile latency per route.", legend="list"), 8, 8)
     d.add(timeseries("Query frontend", [
-        prom(f"sum by (op, result) (rate(tempo_query_frontend_queries_total{{{j}}}[<ri>]))", "{{op}} {{result}}")],
+        prom(f"sum by (op, result) (rate(tempo_query_frontend_queries_total{{{j}}}[<ri>])) or on() vector(0)",
+             "{{op}} {{result}}")],
         "reqps", "Trace lookups and searches by outcome. Grafana's trace panels and the service map "
                  "issue these.", legend="list"), 8, 8)
 

@@ -18,7 +18,8 @@ INFO = thresholds((None, BLUE))
 SLO_PERIOD_SECONDS = 30 * 24 * 3600
 
 # The Route variable. Requests that matched no route carry no http.route
-# attribute; the All option (".*") includes them.
+# attribute; the All option (".*") includes them. The index is Go's exact-root
+# pattern "/{$}", not a prefix match, so that is the label value.
 ROUTE = query_var("route", "Route", 'label_values(http_server_request_duration_seconds_count{job="snip"}, http_route)')
 
 # RED expressions for the service.

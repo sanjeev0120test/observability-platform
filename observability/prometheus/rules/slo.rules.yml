@@ -212,7 +212,7 @@ groups:
       - record: slo:sli_error:ratio_rate5m
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[5m]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[5m]))
             or vector(0)
           )
           /
@@ -224,7 +224,7 @@ groups:
       - record: slo:sli_error:ratio_rate30m
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[30m]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[30m]))
             or vector(0)
           )
           /
@@ -236,7 +236,7 @@ groups:
       - record: slo:sli_error:ratio_rate1h
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[1h]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[1h]))
             or vector(0)
           )
           /
@@ -588,7 +588,7 @@ groups:
       - record: slo:sli_error:ratio_rate2h
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[2h]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[2h]))
             or vector(0)
           )
           /
@@ -600,7 +600,7 @@ groups:
       - record: slo:sli_error:ratio_rate6h
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[6h]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[6h]))
             or vector(0)
           )
           /
@@ -612,7 +612,7 @@ groups:
       - record: slo:sli_error:ratio_rate1d
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[1d]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[1d]))
             or vector(0)
           )
           /
@@ -624,7 +624,7 @@ groups:
       - record: slo:sli_error:ratio_rate3d
         expr: |-
           (
-            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|shed"}[3d]))
+            sum(rate(loadgen_requests_total{job="loadgen", loadgen_outcome=~"server_error|network_error|timeout|shed"}[3d]))
             or vector(0)
           )
           /

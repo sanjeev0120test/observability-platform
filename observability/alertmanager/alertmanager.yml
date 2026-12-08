@@ -45,10 +45,13 @@ inhibit_rules:
     target_matchers: ['service="snip"', 'alertname!="SnipDown"']
     equal: [service]
 
-  # A stepping host clock explains missed rule evaluations and rejected
-  # out-of-order samples; one ticket naming the cause is enough.
+  # A stepping host clock explains missed rule evaluations, rejected
+  # out-of-order samples and the metric-delivery SLO burning on those
+  # rejections. One ticket naming the cause is enough.
   - source_matchers: ['alertname="HostClockUnstable"']
     target_matchers: ['alertname=~"PrometheusRuleGroupMissedEvaluations|CollectorExportFailing"']
+  - source_matchers: ['alertname="HostClockUnstable"']
+    target_matchers: ['alertname=~"SLOErrorBudget.*"', 'service="telemetry-pipeline"', 'slo="metric-delivery"']
 
 receivers:
   - name: app-pager

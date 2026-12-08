@@ -152,14 +152,14 @@
     {
       "type": "gauge",
       "title": "Link store",
-      "description": "Links held against the store's capacity of 100,000. At 100% creations fail with 507.",
+      "description": "Links held against snip_links_limit. At 100% creations fail with 507.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(snip_links_stored{job=\"snip\"}) / 100000",
+          "expr": "max(snip_links_stored{job=\"snip\"}) / max(snip_links_limit{job=\"snip\"})",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
@@ -219,14 +219,14 @@
     {
       "type": "gauge",
       "title": "Redirect cache",
-      "description": "Cache entries against the cache's capacity of 5,000. A full cache evicts, which lowers the hit ratio.",
+      "description": "Cache entries against snip_cache_limit. A full cache evicts, which lowers the hit ratio.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(snip_cache_entries{job=\"snip\"}) / 5000",
+          "expr": "max(snip_cache_entries{job=\"snip\"}) / max(snip_cache_limit{job=\"snip\"})",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
@@ -940,7 +940,7 @@
     {
       "type": "timeseries",
       "title": "Link store growth",
-      "description": "Links stored, with a linear forecast six hours ahead based on the last 30 minutes.",
+      "description": "Links stored, with a linear forecast six hours ahead based on the last 30 minutes. Capacity is the limit the process exports, not a number baked into the dashboard.",
       "targets": [
         {
           "datasource": {
@@ -971,7 +971,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "vector(100000)",
+          "expr": "max(snip_links_limit{job=\"snip\"})",
           "legendFormat": "capacity",
           "editorMode": "code",
           "range": true,
@@ -1125,7 +1125,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(100000 - max(snip_links_stored{job=\"snip\"})) / (max(deriv(snip_links_stored{job=\"snip\"}[30m])) > 0)",
+          "expr": "(max(snip_links_limit{job=\"snip\"}) - max(snip_links_stored{job=\"snip\"})) / (max(deriv(snip_links_stored{job=\"snip\"}[30m])) > 0)",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": false,
