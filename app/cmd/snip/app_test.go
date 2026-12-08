@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -182,6 +183,9 @@ func TestCreateRedirectAndStats(t *testing.T) {
 		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "https://example.com/docs?page=1" {
 			t.Fatalf("redirect %d: got %d -> %q", i, resp.StatusCode, resp.Header.Get("Location"))
 		}
+		if resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("redirect %d cached: %q", i, resp.Header.Get("Cache-Control"))
+		}
 	}
 
 	resp, body := get(t, srv.URL+"/api/v1/links/"+link.Code)
@@ -202,6 +206,7 @@ func TestValidation(t *testing.T) {
 		"bad scheme":   `{"url":"ftp://example.com/file"}`,
 		"javascript":   `{"url":"javascript:alert(1)"}`,
 		"missing host": `{"url":"https:///path"}`,
+		"userinfo":     `{"url":"https://user:secret@example.com/a"}`,
 		"too long":     `{"url":"https://example.com/` + strings.Repeat("a", 2100) + `"}`,
 	}
 	for name, body := range cases {
@@ -265,7 +270,6 @@ func TestTelemetryContract(t *testing.T) {
 		{duration, map[string]string{"http.request.method": "GET", "http.route": "/r/{code}", "http.response.status_code": "302"}, 1},
 		{duration, map[string]string{"http.request.method": "GET", "http.route": "/r/{code}", "http.response.status_code": "404"}, 1},
 		{"http.server.response.body.size", map[string]string{"http.route": "/r/{code}", "http.response.status_code": "302"}, 1},
-		{"http.server.active_requests", map[string]string{"http.request.method": "GET"}, 0},
 		{"snip.links.created", nil, 1},
 		{"snip.links.stored", nil, 1},
 		{"snip.redirects", map[string]string{"snip.redirect.result": "hit"}, 1},
@@ -279,6 +283,16 @@ func TestTelemetryContract(t *testing.T) {
 		if got := env.value(t, c.metric, c.attrs); got != c.want {
 			t.Errorf("%s%v = %v, want %v", c.metric, c.attrs, got, c.want)
 		}
+	}
+	var inflight float64
+	for _, p := range env.collect(t, "http.server.active_requests") {
+		inflight += p.value
+		if route := p.attrs["http.route"]; route != "" && route != "/api/v1/links" && route != "/r/{code}" {
+			t.Errorf("active requests route %q", route)
+		}
+	}
+	if inflight != 0 {
+		t.Errorf("active requests = %v, want 0", inflight)
 	}
 
 	// Cardinality contract: http.route only ever holds a route pattern. An
@@ -391,6 +405,9 @@ func TestRootRouteIsSlash(t *testing.T) {
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatal("missing nosniff header")
 	}
+	if resp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatal("missing frame denial")
+	}
 	if got := env.value(t, "http.server.request.duration", map[string]string{"http.route": "/{$}"}); got != 1 {
 		t.Fatalf("root route samples = %v", got)
 	}
@@ -456,6 +473,85 @@ func TestCacheReplaceDoesNotEvictAndExpiryDrops(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	if c.Len() != 0 {
 		t.Fatalf("expired entry still counted: %d", c.Len())
+	}
+}
+
+func TestURLCanonicalisation(t *testing.T) {
+	_, srv := newTestServer(t)
+	_, first := create(t, srv, `{"url":"HTTPS://Example.COM:443/docs"}`)
+	resp, again := create(t, srv, `{"url":"https://example.com/docs"}`)
+	if resp.StatusCode != http.StatusOK || again.Code != first.Code || again.URL != "https://example.com/docs" {
+		t.Fatalf("canonical create: %d %+v vs %+v", resp.StatusCode, again, first)
+	}
+}
+
+func TestStoreDeadlineIsGatewayTimeout(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.store.baseLatency = time.Hour
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err := env.app.store.Get(ctx, "missing")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("store error %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/r/missing", nil)
+	env.app.storeError(rec, req, "get", err)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status %d, want 504", rec.Code)
+	}
+}
+
+func TestShortCodeExhaustionTerminates(t *testing.T) {
+	env := newTestEnv(t)
+	const target = "https://example.com/collide"
+	env.app.store.mu.Lock()
+	for salt := 0; salt < maxSalt; salt++ {
+		code := shortCode(target, salt)
+		env.app.store.links[code] = &Link{Code: code, URL: "https://other.example/" + string(rune('a'+salt))}
+	}
+	env.app.store.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _, err := env.app.store.Put(ctx, target)
+	if !errors.Is(err, ErrCodeExhausted) || ctx.Err() != nil {
+		t.Fatalf("err=%v ctx=%v", err, ctx.Err())
+	}
+}
+
+func TestFlightPanicDoesNotStrandWaiters(t *testing.T) {
+	var g flightGroup
+	got := make(chan error, 1)
+	go func() {
+		_, err := g.do("k", func() (string, error) { panic("boom") })
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		if err == nil || !strings.Contains(err.Error(), "boom") {
+			t.Fatalf("leader err %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("panicking flight did not finish")
+	}
+	v, err := g.do("k", func() (string, error) { return "ok", nil })
+	if err != nil || v != "ok" {
+		t.Fatalf("next flight %q %v", v, err)
+	}
+}
+
+func TestProbeURLRewritesWildcards(t *testing.T) {
+	cases := map[string]string{
+		":8080":         "http://127.0.0.1:8080/readyz",
+		"0.0.0.0:8080":  "http://127.0.0.1:8080/readyz",
+		"[::]:8080":     "http://127.0.0.1:8080/readyz",
+		"10.1.2.3:8080": "http://10.1.2.3:8080/readyz",
+	}
+	for addr, want := range cases {
+		got, err := probeURL(addr)
+		if err != nil || got != want {
+			t.Errorf("%s: %q %v, want %s", addr, got, err, want)
+		}
 	}
 }
 

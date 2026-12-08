@@ -174,6 +174,7 @@ Prometheus.
 | `http_server_request_duration_seconds` | histogram | `http_request_method`, `http_route`, `http_response_status_code` | `otelhttp` |
 | `http_server_active_requests` | gauge | - | snip |
 | `http_server_response_body_size_bytes` | histogram | method, route, status | snip |
+| `http_server_request_body_size_bytes` | histogram | method, route, status | snip |
 | `db_client_operation_duration_seconds` | histogram | `db_operation_name`, `snip_store_result`, `error_type` | snip |
 | `snip_links_created_total` | counter | - | snip |
 | `snip_redirects_total` | counter | `snip_redirect_result` | snip |
@@ -315,7 +316,7 @@ file.
 |---|---|---|---|
 | snip | availability | 99.9% | a response with a 5xx status (4xx is the caller's fault) |
 | snip | latency | 99% | a request slower than 250ms at the server |
-| snip | journeys | 99.5% | a synthetic request that got a 5xx, failed on the network, timed out, or was shed; measured at the client |
+| snip | journeys | 99.5% | a synthetic request that got a 5xx, an unexpected status, failed on the network, timed out, or was shed; measured at the client |
 | snip | uptime | 99.9% | a failed black-box probe of `/readyz` |
 | telemetry-pipeline | trace-delivery | 99.9% | a span the collector refused or failed to export |
 | telemetry-pipeline | metric-delivery | 99.9% | a metric point the collector refused or failed to export |
@@ -497,6 +498,8 @@ Settings, as environment variables for `docker compose`:
 | `CHAOS_ERROR_RATE` | `0.02` | Share of store calls that fail during a scheduled experiment. |
 | `CHAOS_LATENCY_MS` | `300` | Delay added to slowed store calls during a scheduled experiment. |
 | `TRACE_SAMPLE_RATIO` | `1.0` | Head sampling ratio for traces. |
+| `MAX_LINKS` | `100000` | Maximum links the store holds. Exported as `snip_links_limit`. |
+| `CACHE_LIMIT` | `5000` | Maximum redirect-cache entries. Exported as `snip_cache_limit`. |
 | `VERSION`, `COMMIT` | `2.0.0`, `local` | Built into the binary; reported as `service.version` and `vcs.ref.head.revision`. |
 
 The container health check calls `/readyz`, so Docker stops treating the process as healthy

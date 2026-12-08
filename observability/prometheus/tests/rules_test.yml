@@ -264,6 +264,44 @@ tests:
               dashboard_url: http://localhost:3000/d/capacity
 
   # ------------------------------------------------------------------------
+  - name: the redirect cache pages off the exported limit
+    interval: 15s
+    input_series:
+      - series: 'snip_cache_entries{job="snip", instance="a"}'
+        values: '90x80'
+      - series: 'snip_cache_limit{job="snip", instance="a"}'
+        values: '100x80'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: SnipCacheNearCapacity, exp_alerts: []}
+      - eval_time: 15m
+        alertname: SnipCacheNearCapacity
+        exp_alerts:
+          - exp_labels: {severity: ticket, service: snip, tier: app}
+            exp_annotations:
+              summary: "The redirect cache is 90% full"
+              description: "At snip_cache_limit the cache evicts entries and redirects fall through to the store. The limit is exported, not a fixed number."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
+              dashboard_url: http://localhost:3000/d/capacity
+
+  # ------------------------------------------------------------------------
+  - name: a slow readiness probe raises a ticket before the probe fails
+    interval: 15s
+    input_series:
+      - series: 'probe_duration_seconds{job="probe", target="snip", instance="http://snip:8080/readyz"}'
+        values: '2x80'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: SnipProbeSlow, exp_alerts: []}
+      - eval_time: 10m
+        alertname: SnipProbeSlow
+        exp_alerts:
+          - exp_labels: {severity: ticket, service: snip, tier: app, job: probe, target: snip, instance: "http://snip:8080/readyz"}
+            exp_annotations:
+              summary: "The snip readiness probe took 2s"
+              description: "The process answers, but slowly. Latency burns and timeouts follow if this stays above a second."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
+              dashboard_url: http://localhost:3000/d/synthetics
+
+  # ------------------------------------------------------------------------
   - name: the watchdog always fires
     interval: 15s
     input_series: []

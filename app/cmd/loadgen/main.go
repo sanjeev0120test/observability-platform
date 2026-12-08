@@ -60,6 +60,7 @@ type generator struct {
 
 	mu    sync.RWMutex
 	codes []string
+	seen  map[string]struct{}
 }
 
 func (g *generator) count(ctx context.Context, scenario, outcome string) {
@@ -114,6 +115,7 @@ func main() {
 		tracer:   tel.TracerProvider.Tracer(scope, trace.WithInstrumentationVersion(version)),
 		requests: requests,
 		duration: duration,
+		seen:     map[string]struct{}{},
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 			// otelhttp creates the HTTP client span, injects W3C trace
@@ -207,6 +209,8 @@ func (g *generator) one(ctx context.Context) {
 	case p < 0.96:
 		if code, ok := g.pickCode(); ok {
 			g.do(ctx, "stats", http.MethodGet, "/api/v1/links/"+code, nil, http.StatusOK)
+		} else {
+			g.create(ctx)
 		}
 	default:
 		g.do(ctx, "index", http.MethodGet, "/", nil, http.StatusOK)
@@ -229,7 +233,8 @@ func (g *generator) create(ctx context.Context) {
 	}
 	if json.Unmarshal(resp, &v) == nil && v.Code != "" {
 		g.mu.Lock()
-		if len(g.codes) < 5000 {
+		if _, ok := g.seen[v.Code]; !ok && len(g.codes) < 5000 {
+			g.seen[v.Code] = struct{}{}
 			g.codes = append(g.codes, v.Code)
 		}
 		g.mu.Unlock()
@@ -331,7 +336,12 @@ func (g *generator) chaosLoop(ctx context.Context, every time.Duration, spec map
 				g.log.Error("could not start chaos experiment", "error", err.Error())
 				continue
 			}
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				g.log.Error("chaos experiment was rejected", "http.response.status_code", resp.StatusCode)
+				continue
+			}
 			g.log.Warn("scheduled chaos experiment started", "spec", string(body))
 		}
 	}

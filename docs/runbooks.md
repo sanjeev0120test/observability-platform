@@ -11,12 +11,13 @@ Each runbook has the same shape: **what it means**, **confirm**, **act**.
 | `SLOErrorBudgetFastBurn`, `SLOErrorBudgetBurn` | page | [SLO error budget burn](#slo-error-budget-burn) |
 | `SLOErrorBudgetSlowBurn` | ticket | [SLO error budget burn](#slo-error-budget-burn) |
 | `SnipDown`, `SnipCrashLooping` | page | [Snip down](#snip-down) |
+| `SnipProbeSlow` | ticket | [Snip down](#snip-down) |
 | `SnipNoTraffic` | ticket | [Snip no traffic](#snip-no-traffic) |
 | `SnipTelemetryMissing` | ticket | [Telemetry missing](#telemetry-missing) |
 | `SnipHandlerPanics` | ticket | [Handler panics](#handler-panics) |
 | `SnipStoreErrors` | info | [Store errors](#store-errors) |
 | `SnipChaosExperimentActive` | info | [Chaos experiments](#chaos-experiments) |
-| `SnipGoroutineLeak`, `SnipFileDescriptorsNearLimit`, `SnipStoreNearCapacity` | ticket | [Saturation](#saturation) |
+| `SnipGoroutineLeak`, `SnipFileDescriptorsNearLimit`, `SnipStoreNearCapacity`, `SnipCacheNearCapacity` | ticket | [Saturation](#saturation) |
 | `Watchdog` | none | [Watchdog](#watchdog) |
 | `ObservabilityTargetDown`, `ObservabilityProbeFailing`, `PrometheusRuleEvaluationFailures`, `PrometheusRuleGroupMissedEvaluations`, `PrometheusAlertmanagerUnreachable`, `AlertmanagerNotificationsFailing` | ticket | [Observability stack](#observability-stack) |
 | `CollectorRefusingTelemetry`, `CollectorExportFailing`, `CollectorExportQueueFilling`, `CollectorConfigInvalid`, `LogPipelineDroppingEntries`, `TracesDiscarded`, `LogsDiscarded` | ticket | [Telemetry pipeline](#telemetry-pipeline) |
@@ -76,6 +77,7 @@ emergency: find the chronic cause before the budget runs out.
 
 Alerts: `SnipDown` (page): the black-box probe of `/readyz` has failed for a minute.
 `SnipCrashLooping` (page): the process restarted more than twice in 15 minutes.
+`SnipProbeSlow` (ticket): the same probe succeeds, but takes more than a second.
 
 **What it means.** The service is not answering. Application metrics are pushed, so there is
 no `up` series for it and no error ratio either: with no requests served, burn-rate alerts
@@ -181,7 +183,8 @@ Turn the schedule off with `CHAOS_INTERVAL=0 docker compose up -d loadgen`.
 
 ## Saturation
 
-Alerts: `SnipGoroutineLeak`, `SnipFileDescriptorsNearLimit`, `SnipStoreNearCapacity` (ticket).
+Alerts: `SnipGoroutineLeak`, `SnipFileDescriptorsNearLimit`, `SnipStoreNearCapacity`,
+`SnipCacheNearCapacity` (ticket).
 
 **What it means.** A finite resource is close to its limit. Saturation is the leading
 indicator: latency and errors follow.
@@ -197,7 +200,10 @@ flat under steady load). **Capacity & Saturation** for the link store and its fo
   missing timeout or an unclosed response body.
 * File descriptors: usually the same leak seen from the other side.
 * Store near capacity: the alert compares `snip_links_stored` with `snip_links_limit`. At the
-  limit, creation fails with 507. Raise the limit or expire old links.
+  limit, creation fails with 507. Raise `MAX_LINKS` or expire old links.
+* Cache near capacity: the alert compares `snip_cache_entries` with `snip_cache_limit`. A full
+  cache evicts live entries, so hot redirects start paying the store latency again. Raise
+  `CACHE_LIMIT` or shorten `CACHE_TTL`.
 
 ---
 

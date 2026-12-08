@@ -2424,7 +2424,7 @@
     {
       "type": "timeseries",
       "title": "Availability: server vs client view",
-      "description": "The server only knows about requests that reached it. The synthetic client also sees timeouts and connection failures. When the two disagree, suspect the network.",
+      "description": "The server only knows about requests that reached it. The synthetic client also sees unexpected statuses, timeouts and connection failures. When the two disagree, suspect the network or a response the scenario did not expect.",
       "targets": [
         {
           "datasource": {
@@ -2443,7 +2443,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "1 - (sum(rate(loadgen_requests_total{job=\"loadgen\", loadgen_outcome=~\"server_error|network_error|shed\"}[$__rate_interval])) or vector(0)) / sum(rate(loadgen_requests_total{job=\"loadgen\"}[$__rate_interval]))",
+          "expr": "1 - (sum(rate(loadgen_requests_total{job=\"loadgen\", loadgen_outcome=~\"server_error|unexpected_status|network_error|timeout|shed\"}[$__rate_interval])) or vector(0)) / sum(rate(loadgen_requests_total{job=\"loadgen\"}[$__rate_interval]))",
           "legendFormat": "client-side (synthetic)",
           "editorMode": "code",
           "range": true,

@@ -137,10 +137,11 @@ def command_center():
     d.add(timeseries("Availability: server vs client view", [
         prom(f"1 - {ERR} / {REQ}", "server-side (SLI)"),
         prom('1 - (sum(rate(loadgen_requests_total{job="loadgen", '
-             'loadgen_outcome=~"server_error|network_error|shed"}[<ri>])) or vector(0))'
+             'loadgen_outcome=~"server_error|unexpected_status|network_error|timeout|shed"}[<ri>])) or vector(0))'
              ' / sum(rate(loadgen_requests_total{job="loadgen"}[<ri>]))', "client-side (synthetic)")],
         "percentunit", "The server only knows about requests that reached it. The synthetic client also "
-                       "sees timeouts and connection failures. When the two disagree, suspect the network.",
+                       "sees unexpected statuses, timeouts and connection failures. When the two disagree, "
+                       "suspect the network or a response the scenario did not expect.",
         min_=None, max_=1, decimals=2,
         overrides=[color("server-side (SLI)", GREEN), color("client-side (synthetic)", BLUE)]), 6, 7)
 
