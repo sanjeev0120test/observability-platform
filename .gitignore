@@ -1,0 +1,16 @@
+# Binaries
+/app/snip
+/app/loadgen
+*.exe
+*.test
+*.out
+
+# Python
+__pycache__/
+*.pyc
+
+# Local environment
+.env
+.idea/
+.vscode/
+.DS_Store
