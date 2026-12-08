@@ -13,8 +13,6 @@ docker compose up -d --build            # service, load generator and the full s
 python scripts/smoke.py --wait 240      # prove it: every component, rule, dashboard query and correlation
 ```
 
-Then open <http://localhost:3000>. There is no login; Grafana opens on **SRE Home**.
-
 ## Contents
 
 1. [Scope](#scope)
