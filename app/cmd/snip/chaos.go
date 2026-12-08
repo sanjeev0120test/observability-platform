@@ -30,7 +30,11 @@ type Chaos struct {
 }
 
 const maxChaosDuration = 15 * time.Minute
-const maxChaosLatency = 30 * time.Second
+
+// maxChaosLatency stays under the server WriteTimeout (15s). A larger
+// injection is cut off by the server and shows up as a timeout, so the
+// latency the experiment asked for would never be what the client measured.
+const maxChaosLatency = 10 * time.Second
 
 func (c *Chaos) Set(spec ChaosSpec) ChaosState {
 	d := time.Duration(spec.DurationS) * time.Second

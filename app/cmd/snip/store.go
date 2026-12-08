@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("link not found")
-	ErrUnavailable = errors.New("store unavailable")
-	ErrFull        = errors.New("store is full")
+	ErrNotFound      = errors.New("link not found")
+	ErrUnavailable   = errors.New("store unavailable")
+	ErrFull          = errors.New("store is full")
+	ErrCodeExhausted = errors.New("short code space exhausted for this url")
 )
 
 // Link is a shortened URL.
@@ -78,7 +79,7 @@ func (s *Store) Put(ctx context.Context, url string) (link Link, created bool, e
 	err = s.op(ctx, "put", func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		for salt := 0; ; salt++ {
+		for salt := 0; salt < maxSalt; salt++ {
 			code := shortCode(url, salt)
 			if l, ok := s.links[code]; ok {
 				if l.URL == url {
@@ -95,6 +96,7 @@ func (s *Store) Put(ctx context.Context, url string) (link Link, created bool, e
 			link, created = *l, true
 			return nil
 		}
+		return ErrCodeExhausted
 	})
 	return link, created, err
 }
@@ -174,6 +176,8 @@ func errorType(err error) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case errors.Is(err, ErrCodeExhausted):
+		return "collision"
 	default:
 		return "_OTHER"
 	}
@@ -209,6 +213,11 @@ func (s *Store) simulate(ctx context.Context) error {
 	}
 	return nil
 }
+
+// maxSalt bounds re-hashing when a code is already taken by a different URL.
+// Seven base62 characters make a collision vanishingly rare; the bound is
+// what stops a pathological key set from looping forever.
+const maxSalt = 8
 
 const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 

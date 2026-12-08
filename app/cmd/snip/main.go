@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -28,7 +29,7 @@ var (
 )
 
 func main() {
-	healthcheck := flag.Bool("healthcheck", false, "probe the local /healthz endpoint and exit 0/1")
+	healthcheck := flag.Bool("healthcheck", false, "probe the local /readyz endpoint and exit 0/1")
 	flag.Parse()
 
 	cfg := Config{
@@ -38,6 +39,8 @@ func main() {
 		StoreLatency:     envDuration("STORE_LATENCY", 4*time.Millisecond),
 		StoreFailureRate: envFloat("STORE_FAILURE_RATE", 0.0002),
 		CacheTTL:         envDuration("CACHE_TTL", 20*time.Second),
+		MaxLinks:         envInt("MAX_LINKS", 100_000),
+		CacheLimit:       envInt("CACHE_LIMIT", 5000),
 	}
 
 	if *healthcheck {
@@ -57,6 +60,7 @@ func main() {
 	app, err := NewApp(cfg, log, tel.TracerProvider, tel.MeterProvider)
 	if err != nil {
 		log.Error("startup failed", "error", err.Error())
+		flushTelemetry(tel)
 		os.Exit(1)
 	}
 	srv := &http.Server{
@@ -76,7 +80,7 @@ func main() {
 	go func() { errc <- srv.ListenAndServe() }()
 	go func() {
 		if err := admin.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-			log.Warn("admin server stopped", "error", err.Error())
+			errc <- fmt.Errorf("admin server: %w", err)
 		}
 	}()
 	log.Info("server started", "addr", cfg.Addr, "admin_addr", cfg.AdminAddr, "commit", commit,
@@ -86,6 +90,12 @@ func main() {
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {
 			log.Error("server failed", "error", err.Error())
+			app.ready.Store(false)
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = srv.Shutdown(sctx)
+			_ = admin.Shutdown(sctx)
+			cancel()
+			flushTelemetry(tel)
 			os.Exit(1)
 		}
 	case <-ctx.Done():
@@ -118,9 +128,28 @@ func pprofMux() http.Handler {
 
 // probe implements the container healthcheck without needing a shell or
 // curl in the (distroless) image.
+// probeURL is the readiness URL for a listen address. A wildcard bind
+// (":8080", "0.0.0.0:8080") is probed on loopback; a specific host is probed
+// as given. Concatenating the raw address onto 127.0.0.1 breaks both.
+func probeURL(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/readyz", nil
+}
+
 func probe(addr string) int {
+	url, err := probeURL(addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	c := http.Client{Timeout: 2 * time.Second}
-	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1%s/readyz", addr))
+	resp, err := c.Get(url)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -144,6 +173,24 @@ func envFloat(key string, def float64) float64 {
 		return v
 	}
 	return def
+}
+
+func flushTelemetry(tel *telemetry.Telemetry) {
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = tel.Shutdown(sctx)
+}
+
+func envInt(key string, def int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
 }
 
 func envDuration(key string, def time.Duration) time.Duration {

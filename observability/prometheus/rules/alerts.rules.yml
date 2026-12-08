@@ -24,6 +24,15 @@ groups:
           description: "{{ $labels.instance }} is not answering. Burn-rate alerts cannot see this: with no requests served there is no error ratio."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
           dashboard_url: http://localhost:3000/d/synthetics
+      - alert: SnipProbeSlow
+        expr: probe_duration_seconds{job="probe", target="snip"} > 1
+        for: 5m
+        labels: {severity: ticket, service: snip, tier: app}
+        annotations:
+          summary: "The snip readiness probe took {{ $value | humanizeDuration }}"
+          description: "The process answers, but slowly. Latency burns and timeouts follow if this stays above a second."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
+          dashboard_url: http://localhost:3000/d/synthetics
       - alert: SnipNoTraffic
         expr: sum(rate(http_server_request_duration_seconds_count{job="snip"}[5m])) == 0
         for: 5m
@@ -114,6 +123,16 @@ groups:
         annotations:
           summary: "The link store is {{ $value | humanizePercentage }} full"
           description: "At the limit, link creation fails with 507. The limit is snip_links_limit, not a fixed number. See the capacity dashboard for the forecast."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
+          dashboard_url: http://localhost:3000/d/capacity
+      - alert: SnipCacheNearCapacity
+        expr: |
+          max(snip_cache_entries{job="snip"}) / max(snip_cache_limit{job="snip"}) > 0.8
+        for: 10m
+        labels: {severity: ticket, service: snip, tier: app}
+        annotations:
+          summary: "The redirect cache is {{ $value | humanizePercentage }} full"
+          description: "At snip_cache_limit the cache evicts entries and redirects fall through to the store. The limit is exported, not a fixed number."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
           dashboard_url: http://localhost:3000/d/capacity
 

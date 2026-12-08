@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -37,6 +38,7 @@ type Config struct {
 	StoreFailureRate float64
 	CacheTTL         time.Duration
 	MaxLinks         int
+	CacheLimit       int
 }
 
 // App is the snip URL shortener.
@@ -61,6 +63,9 @@ func NewApp(cfg Config, log *slog.Logger, tp trace.TracerProvider, mp metric.Met
 	if cfg.MaxLinks <= 0 {
 		cfg.MaxLinks = 100_000
 	}
+	if cfg.CacheLimit <= 0 {
+		cfg.CacheLimit = 5000
+	}
 	meter := mp.Meter(scope, metric.WithInstrumentationVersion(version))
 	m, err := newMetrics(meter)
 	if err != nil {
@@ -71,7 +76,7 @@ func NewApp(cfg Config, log *slog.Logger, tp trace.TracerProvider, mp metric.Met
 		tracer: tp.Tracer(scope, trace.WithInstrumentationVersion(version)),
 	}
 	a.store = NewStore(cfg.MaxLinks, cfg.StoreLatency, cfg.StoreFailureRate, a.chaos, a.m, a.tracer)
-	a.cache = newCache(cfg.CacheTTL, 5000, a.m)
+	a.cache = newCache(cfg.CacheTTL, cfg.CacheLimit, a.m)
 	if err := registerGauges(meter, a.store, a.cache, a.chaos); err != nil {
 		return nil, err
 	}
@@ -123,6 +128,7 @@ func (a *App) Routes() http.Handler {
 		// runs after otelhttp has already started the span.
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
 		if _, pattern := ops.Handler(r); pattern != "" {
 			ops.ServeHTTP(w, r)
 			return
@@ -173,12 +179,28 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 		ctx := r.Context()
 		span := trace.SpanFromContext(ctx)
 
-		inFlight := metric.WithAttributes(
+		// The pattern is known before the handler runs, so the in-flight
+		// gauge can carry the same bounded route the duration histogram uses.
+		_, pattern := api.Handler(r)
+		route := routeOf(pattern)
+		inFlightAttrs := []attribute.KeyValue{
 			attribute.String("http.request.method", r.Method),
 			attribute.String("url.scheme", "http"),
-		)
+		}
+		if route != "" {
+			inFlightAttrs = append(inFlightAttrs, attribute.String("http.route", route))
+		}
+		inFlight := metric.WithAttributes(inFlightAttrs...)
 		a.m.activeRequests.Add(ctx, 1, inFlight)
 		defer a.m.activeRequests.Add(ctx, -1, inFlight)
+
+		// Chunked requests report ContentLength -1. Count the bytes actually
+		// read so the body-size histogram still covers them.
+		var counted *countingReader
+		if r.Body != nil && r.Body != http.NoBody && r.ContentLength < 0 {
+			counted = &countingReader{r: r.Body}
+			r.Body = counted
+		}
 
 		rw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		func() {
@@ -193,7 +215,7 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 					a.fail(rw, http.StatusInternalServerError, "panic", "internal error")
 				}
 			}()
-			if _, pattern := api.Handler(r); pattern == "" {
+			if pattern == "" {
 				a.fail(rw, http.StatusNotFound, "route_not_found", "no such route")
 				return
 			}
@@ -201,7 +223,9 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 		}()
 
 		elapsed := time.Since(start)
-		route := routeOf(r.Pattern)
+		if got := routeOf(r.Pattern); got != "" {
+			route = got
+		}
 		if route != "" {
 			// otelhttp names the span after the route and labels its metrics
 			// with it, but leaves the span attribute to the application.
@@ -221,8 +245,12 @@ func (a *App) observe(api *http.ServeMux) http.Handler {
 		if route != "" {
 			sizeAttrs = append(sizeAttrs, attribute.String("http.route", route))
 		}
-		if r.ContentLength > 0 {
-			a.m.requestSize.Record(ctx, r.ContentLength, metric.WithAttributes(sizeAttrs...))
+		bodySize := r.ContentLength
+		if counted != nil && counted.n > 0 {
+			bodySize = counted.n
+		}
+		if bodySize > 0 {
+			a.m.requestSize.Record(ctx, bodySize, metric.WithAttributes(sizeAttrs...))
 		}
 		a.m.responseSize.Record(ctx, int64(rw.bytes), metric.WithAttributes(sizeAttrs...))
 
@@ -370,6 +398,9 @@ func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
 	a.store.Hit(code)
 	a.m.redirects.Add(ctx, 1, redirectHit)
 	a.log.DebugContext(ctx, "redirect", "snip.code", code)
+	// A cached 302 would skip the service, so hit counts and latency would
+	// describe the browser cache instead of the shortener.
+	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
@@ -410,6 +441,10 @@ func (a *App) storeError(w http.ResponseWriter, r *http.Request, op string, err 
 		a.fail(w, http.StatusNotFound, "link_not_found", "no link with that code")
 	case errors.Is(err, context.Canceled):
 		a.fail(w, 499, "client_closed_request", "client closed the request")
+	case errors.Is(err, context.DeadlineExceeded):
+		a.fail(w, http.StatusGatewayTimeout, "timeout", "timed out waiting for the link store")
+	case errors.Is(err, ErrCodeExhausted):
+		a.fail(w, http.StatusServiceUnavailable, "code_collision", "could not allocate a short code")
 	case errors.Is(err, ErrFull):
 		a.log.ErrorContext(r.Context(), "store operation failed", "db.operation.name", op, "error", err.Error())
 		a.fail(w, http.StatusInsufficientStorage, "store_full", "link store is full")
@@ -472,15 +507,51 @@ func validateURL(raw string) (string, string) {
 		return "", "too_long"
 	}
 	u, err := url.Parse(raw)
-	switch {
-	case err != nil:
+	if err != nil {
 		return "", "unparseable"
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	switch {
 	case u.Scheme != "http" && u.Scheme != "https":
 		return "", "bad_scheme"
 	case u.Host == "":
 		return "", "missing_host"
+	case u.User != nil:
+		return "", "has_userinfo"
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "missing_host"
+	}
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port == "" {
+		u.Host = host
+	} else {
+		u.Host = net.JoinHostPort(host, port)
 	}
 	return u.String(), ""
+}
+
+// countingReader records how many bytes a request body actually yielded.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingReader) Close() error {
+	if closer, ok := c.r.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -510,7 +581,7 @@ type flight struct {
 	err  error
 }
 
-func (g *flightGroup) do(key string, fn func() (string, error)) (string, error) {
+func (g *flightGroup) do(key string, fn func() (string, error)) (val string, err error) {
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = map[string]*flight{}
@@ -524,11 +595,15 @@ func (g *flightGroup) do(key string, fn func() (string, error)) (string, error) 
 	g.m[key] = f
 	g.mu.Unlock()
 
-	f.val, f.err = fn()
-	close(f.done)
-
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
-	return f.val, f.err
+	defer func() {
+		if rec := recover(); rec != nil {
+			val, err = "", fmt.Errorf("panic: %v", rec)
+		}
+		f.val, f.err = val, err
+		close(f.done)
+		g.mu.Lock()
+		delete(g.m, key)
+		g.mu.Unlock()
+	}()
+	return fn()
 }
