@@ -155,9 +155,6 @@ loki.write "loki" {
 
 // Pull-based profiling needs nothing from a Go service beyond net/http/pprof,
 // which every component of this stack already serves.
-// A CPU profile blocks for as long as it samples. The default pprof duration
-// is 30s, which is longer than a 15s scrape and comes back as
-// "context deadline exceeded", so the profile is shortened to fit.
 pyroscope.scrape "go" {
   targets = [
     {"__address__" = "snip:6060", "service_name" = "snip"},
@@ -168,12 +165,10 @@ pyroscope.scrape "go" {
   ]
   forward_to      = [pyroscope.write.default.receiver]
   scrape_interval = "15s"
-  scrape_timeout  = "12s"
 
   profiling_config {
     profile.process_cpu {
       enabled = true
-      path    = "/debug/pprof/profile?seconds=5"
     }
     profile.memory {
       enabled = true
