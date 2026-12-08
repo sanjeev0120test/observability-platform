@@ -1,0 +1,129 @@
+# SLO recording rules for snip.
+#
+# Two SLOs, both measured at the server over user-facing routes only
+# (health checks, scrapes and admin calls are not instrumented at all):
+#
+#   availability  99.9% of requests do not fail with a 5xx
+#   latency       99%   of requests complete within 250ms
+#
+# Everything downstream (dashboards, burn-rate alerts) reads only the
+# `slo:*` series, so adding an SLO means adding rules here and nothing else.
+#
+#   slo:sli_error:ratio_rate<window>   fraction of bad events in the window
+#   slo:objective:ratio                the target (0.999)
+#   slo:error_budget:ratio             1 - objective
+#   slo:burn_rate:ratio_rate<window>   sli_error / error_budget
+#                                      (1 = budget lasts exactly the SLO period)
+groups:
+  - name: snip-slo-objectives
+    interval: 30s
+    rules:
+      - record: slo:objective:ratio
+        expr: vector(0.999)
+        labels: {service: snip, slo: availability}
+      - record: slo:error_budget:ratio
+        expr: vector(0.001)
+        labels: {service: snip, slo: availability}
+      - record: slo:objective:ratio
+        expr: vector(0.99)
+        labels: {service: snip, slo: latency}
+      - record: slo:error_budget:ratio
+        expr: vector(0.01)
+        labels: {service: snip, slo: latency}
+
+  - name: snip-slo-availability
+    interval: 15s
+    rules:
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[5m])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[5m]))
+        labels: {service: snip, slo: availability}
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[30m])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[30m]))
+        labels: {service: snip, slo: availability}
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[1h])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[1h]))
+        labels: {service: snip, slo: availability}
+      - record: slo:sli_error:ratio_rate2h
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[2h])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[2h]))
+        labels: {service: snip, slo: availability}
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[6h])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[6h]))
+        labels: {service: snip, slo: availability}
+      - record: slo:sli_error:ratio_rate1d
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[1d])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[1d]))
+        labels: {service: snip, slo: availability}
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(http_requests_total{job="snip", status=~"5.."}[3d])) or vector(0))
+          / sum(rate(http_requests_total{job="snip"}[3d]))
+        labels: {service: snip, slo: availability}
+
+  - name: snip-slo-latency
+    interval: 15s
+    rules:
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[5m]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[5m]))
+        labels: {service: snip, slo: latency}
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[30m]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[30m]))
+        labels: {service: snip, slo: latency}
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[1h]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[1h]))
+        labels: {service: snip, slo: latency}
+      - record: slo:sli_error:ratio_rate2h
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[2h]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[2h]))
+        labels: {service: snip, slo: latency}
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[6h]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[6h]))
+        labels: {service: snip, slo: latency}
+      - record: slo:sli_error:ratio_rate1d
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[1d]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[1d]))
+        labels: {service: snip, slo: latency}
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          1 - sum(rate(http_request_duration_seconds_bucket{job="snip", le="0.25"}[3d]))
+            / sum(rate(http_request_duration_seconds_count{job="snip"}[3d]))
+        labels: {service: snip, slo: latency}
+
+  # Burn rates are generic over every SLO defined above.
+  - name: snip-slo-burn-rates
+    interval: 15s
+    rules:
+      - record: slo:burn_rate:ratio_rate5m
+        expr: slo:sli_error:ratio_rate5m / on (service, slo) slo:error_budget:ratio
+      - record: slo:burn_rate:ratio_rate30m
+        expr: slo:sli_error:ratio_rate30m / on (service, slo) slo:error_budget:ratio
+      - record: slo:burn_rate:ratio_rate1h
+        expr: slo:sli_error:ratio_rate1h / on (service, slo) slo:error_budget:ratio
+      - record: slo:burn_rate:ratio_rate2h
+        expr: slo:sli_error:ratio_rate2h / on (service, slo) slo:error_budget:ratio
+      - record: slo:burn_rate:ratio_rate6h
+        expr: slo:sli_error:ratio_rate6h / on (service, slo) slo:error_budget:ratio
+      - record: slo:burn_rate:ratio_rate1d
+        expr: slo:sli_error:ratio_rate1d / on (service, slo) slo:error_budget:ratio
+      - record: slo:burn_rate:ratio_rate3d
+        expr: slo:sli_error:ratio_rate3d / on (service, slo) slo:error_budget:ratio

@@ -1,0 +1,163 @@
+# Alerting philosophy
+#
+#   * Page on symptoms that threaten an SLO, never on causes.
+#   * Use multi-window, multi-burn-rate alerts (Google SRE Workbook, ch. 5):
+#     the long window proves the burn is significant, the short window proves
+#     it is still happening, so alerts fire fast and reset fast.
+#   * severity=page   -> a human must act now
+#     severity=ticket -> fix during working hours
+#     severity=info   -> context only, never notifies
+#   * Every alert links to a runbook and to the dashboard that explains it.
+groups:
+  - name: snip-slo-burn
+    rules:
+      # 2% of a 30-day budget gone in 1 hour.
+      - alert: SLOErrorBudgetFastBurn
+        expr: |
+          slo:burn_rate:ratio_rate1h > 14.4
+          and on (service, slo) slo:burn_rate:ratio_rate5m > 14.4
+        for: 1m
+        labels: {severity: page, burn: fast}
+        annotations:
+          summary: "{{ $labels.service }} {{ $labels.slo }} SLO is burning error budget {{ $value | humanize }}x too fast"
+          description: "Burn rate over 1h and 5m are both above 14.4: at this rate the entire 30-day error budget is gone in about 2 days."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+          dashboard_url: http://localhost:3000/d/snip-slo
+      # 5% of a 30-day budget gone in 6 hours.
+      - alert: SLOErrorBudgetBurn
+        expr: |
+          slo:burn_rate:ratio_rate6h > 6
+          and on (service, slo) slo:burn_rate:ratio_rate30m > 6
+        for: 2m
+        labels: {severity: page, burn: medium}
+        annotations:
+          summary: "{{ $labels.service }} {{ $labels.slo }} SLO is burning error budget {{ $value | humanize }}x too fast"
+          description: "Burn rate over 6h and 30m are both above 6: the 30-day budget would be exhausted in under 5 days."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+          dashboard_url: http://localhost:3000/d/snip-slo
+      # 10% of a 30-day budget gone in 3 days.
+      - alert: SLOErrorBudgetSlowBurn
+        expr: |
+          (slo:burn_rate:ratio_rate1d > 3 and on (service, slo) slo:burn_rate:ratio_rate2h > 3)
+          or
+          (slo:burn_rate:ratio_rate3d > 1 and on (service, slo) slo:burn_rate:ratio_rate6h > 1)
+        for: 15m
+        labels: {severity: ticket, burn: slow}
+        annotations:
+          summary: "{{ $labels.service }} {{ $labels.slo }} SLO is slowly burning error budget ({{ $value | humanize }}x)"
+          description: "Sustained burn above the sustainable rate. Not urgent, but the budget will not last the SLO period unless the cause is fixed."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+          dashboard_url: http://localhost:3000/d/snip-slo
+
+  - name: snip-symptoms
+    rules:
+      - alert: SnipDown
+        expr: up{job="snip"} == 0
+        for: 1m
+        labels: {severity: page, service: snip}
+        annotations:
+          summary: "snip is down: Prometheus cannot scrape {{ $labels.instance }}"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
+          dashboard_url: http://localhost:3000/d/snip-overview
+      - alert: SnipNoTraffic
+        expr: sum(rate(http_requests_total{job="snip"}[5m])) == 0
+        for: 5m
+        labels: {severity: ticket, service: snip}
+        annotations:
+          summary: "snip has served no requests for 5 minutes"
+          description: "Either nobody can reach the service or the edge is broken. SLO ratios are undefined while there is no traffic, so burn-rate alerts cannot catch this."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-no-traffic
+          dashboard_url: http://localhost:3000/d/snip-overview
+      - alert: SyntheticProbeFailing
+        expr: |
+          sum(rate(loadgen_requests_total{outcome=~"server_error|network_error"}[5m]))
+          / sum(rate(loadgen_requests_total[5m])) > 0.05
+        for: 3m
+        labels: {severity: page, service: snip}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of synthetic requests to snip are failing"
+          description: "The client-side view disagrees with (or confirms) the server-side SLI. If only this alert fires, suspect the network path rather than the service."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#synthetic-probe-failing
+          dashboard_url: http://localhost:3000/d/snip-overview
+      - alert: SnipHandlerPanics
+        expr: increase(http_panics_total{job="snip"}[10m]) > 0
+        labels: {severity: ticket, service: snip}
+        annotations:
+          summary: "snip recovered from {{ $value | humanize }} handler panic(s) in the last 10 minutes"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#handler-panics
+          dashboard_url: http://localhost:3000/d/snip-logs
+
+  # Cause-based alerts never page: they exist to shorten diagnosis once a
+  # symptom alert has fired.
+  - name: snip-causes
+    rules:
+      - alert: SnipStoreErrors
+        expr: |
+          sum(rate(snip_store_operation_duration_seconds_count{job="snip", result="error"}[5m]))
+          / sum(rate(snip_store_operation_duration_seconds_count{job="snip"}[5m])) > 0.01
+        for: 2m
+        labels: {severity: info, service: snip}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of snip store operations are failing"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#store-errors
+          dashboard_url: http://localhost:3000/d/snip-overview
+      - alert: SnipChaosExperimentActive
+        expr: snip_chaos_active{job="snip"} == 1
+        labels: {severity: info, service: snip}
+        annotations:
+          summary: "A chaos experiment is injecting faults into snip"
+          description: "Injected error rate {{ with query \"snip_chaos_error_rate\" }}{{ . | first | value | humanizePercentage }}{{ end }}. Errors during this window are intentional."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#chaos-experiments
+          dashboard_url: http://localhost:3000/d/snip-overview
+      - alert: SnipGoroutineLeak
+        expr: go_goroutines{job="snip"} > 2000
+        for: 10m
+        labels: {severity: ticket, service: snip}
+        annotations:
+          summary: "snip has {{ $value | humanize }} goroutines"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
+          dashboard_url: http://localhost:3000/d/go-runtime
+      - alert: SnipFileDescriptorsNearLimit
+        expr: process_open_fds{job="snip"} / process_max_fds{job="snip"} > 0.8
+        for: 5m
+        labels: {severity: ticket, service: snip}
+        annotations:
+          summary: "snip is using {{ $value | humanizePercentage }} of its file descriptors"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
+          dashboard_url: http://localhost:3000/d/go-runtime
+
+  # If the observability stack is blind, every other alert is meaningless.
+  - name: observability-stack
+    rules:
+      - alert: ObservabilityTargetDown
+        expr: up{tier="observability"} == 0
+        for: 2m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/obs-stack
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "Prometheus failed to evaluate rules in group {{ $labels.rule_group }}"
+          description: "SLO recording rules or alerts may be stale."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/obs-stack
+      - alert: LogPipelineDroppingEntries
+        expr: sum(rate(loki_write_dropped_entries_total[5m])) > 0
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Alloy is dropping log entries on the way to Loki"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/obs-stack
+      - alert: TracePipelineDroppingSpans
+        expr: sum(rate(otelcol_exporter_send_failed_spans_total[5m])) > 0
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Alloy is failing to export spans to Tempo"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/obs-stack

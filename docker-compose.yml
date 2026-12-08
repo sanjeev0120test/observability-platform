@@ -1,0 +1,159 @@
+# One command brings up the service and the whole observability stack:
+#
+#   docker compose up -d --build
+#
+# Every port is bound to 127.0.0.1 only. Grafana allows anonymous admin access
+# for a zero-friction local demo - never expose this configuration publicly.
+name: observability-platform
+
+x-defaults: &defaults
+  restart: unless-stopped
+  networks: [obs]
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  # ---------------------------------------------------------------- workload
+  snip:
+    <<: *defaults
+    build:
+      context: ./app
+      args:
+        VERSION: ${VERSION:-1.0.0}
+        COMMIT: ${COMMIT:-local}
+    image: observability-platform/snip:local
+    environment:
+      PUBLIC_URL: http://localhost:8080
+      DEPLOY_ENV: local
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD", "/snip", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on: [alloy]
+
+  # Same image as snip (it ships both binaries), so it is built exactly once.
+  loadgen:
+    <<: *defaults
+    image: observability-platform/snip:local
+    pull_policy: never
+    entrypoint: ["/loadgen"]
+    environment:
+      TARGET_URL: http://snip:8080
+      RPS: ${LOADGEN_RPS:-25}
+      DEPLOY_ENV: local
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
+      # A short, self-expiring fault every CHAOS_INTERVAL keeps the SLO and
+      # alerting dashboards honest. Set CHAOS_INTERVAL=0 for a quiet system.
+      CHAOS_INTERVAL: ${CHAOS_INTERVAL:-15m}
+      CHAOS_DURATION: ${CHAOS_DURATION:-45s}
+      CHAOS_ERROR_RATE: ${CHAOS_ERROR_RATE:-0.05}
+      CHAOS_LATENCY_MS: ${CHAOS_LATENCY_MS:-300}
+    depends_on:
+      snip:
+        condition: service_healthy
+
+  # ----------------------------------------------------------------- metrics
+  prometheus:
+    <<: *defaults
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-remote-write-receiver   # Tempo span metrics + service graph
+      - --enable-feature=exemplar-storage    # metric -> trace jumps
+      - --web.enable-lifecycle
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:9090:9090"]
+
+  alertmanager:
+    <<: *defaults
+    image: prom/alertmanager:v0.28.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./observability/alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    ports: ["127.0.0.1:9093:9093"]
+
+  # -------------------------------------------------------------------- logs
+  loki:
+    <<: *defaults
+    image: grafana/loki:3.5.3
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./observability/loki:/etc/loki:ro
+      - loki-data:/loki
+    ports: ["127.0.0.1:3100:3100"]
+
+  # ------------------------------------------------------------------ traces
+  tempo:
+    <<: *defaults
+    image: grafana/tempo:2.8.1
+    user: "0"   # named volume is root-owned; fine for a local stack
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ./observability/tempo:/etc/tempo:ro
+      - tempo-data:/var/tempo
+    ports: ["127.0.0.1:3200:3200"]
+
+  # ------------------------------------------------------ telemetry pipeline
+  # Alloy is the single collection point: it tails container logs into Loki
+  # and receives OTLP traces for Tempo, so workloads never talk to backends.
+  alloy:
+    <<: *defaults
+    image: grafana/alloy:v1.10.0
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./observability/alloy:/etc/alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    ports: ["127.0.0.1:12345:12345"]
+    depends_on: [loki, tempo]
+
+  # ----------------------------------------------------------- visualisation
+  grafana:
+    <<: *defaults
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_USERS_DEFAULT_THEME: dark
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/snip/00-command-center.json
+      GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 5s
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus, loki, tempo]
+
+networks:
+  obs: {}
+
+volumes:
+  prometheus-data: {}
+  alertmanager-data: {}
+  loki-data: {}
+  tempo-data: {}
+  alloy-data: {}
+  grafana-data: {}

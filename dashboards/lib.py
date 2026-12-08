@@ -1,0 +1,458 @@
+"""A small, dependency-free toolkit for writing Grafana dashboards as code.
+
+Why generate instead of hand-editing JSON?
+
+* Consistency - every panel gets the same units, legends, thresholds, colours
+  and tooltips, so the suite reads as one product instead of seven.
+* Reviewability - a new panel is a three-line diff, not three hundred.
+* Safety - the generator validates what Grafana would silently accept
+  (duplicate ids, panels wider than the grid, targets without a datasource).
+
+Layout is a simple flow: panels are placed left to right on the 24-column
+grid and wrap automatically; `row()` starts a new titled section.
+"""
+from __future__ import annotations
+
+PROM = {"type": "prometheus", "uid": "prometheus"}
+LOKI = {"type": "loki", "uid": "loki"}
+TEMPO = {"type": "tempo", "uid": "tempo"}
+
+# Semantic colours, used identically on every dashboard.
+GREEN, YELLOW, ORANGE, RED = "green", "yellow", "orange", "red"
+BLUE, PURPLE, GREY = "blue", "purple", "#8e8e8e"
+
+_TOKENS = {
+    "<APP>": 'job="snip"',
+    "<R>": 'job="snip", route=~"$route"',
+    "<ri>": "$__rate_interval",
+}
+
+
+def expand(expr: str) -> str:
+    """Expand the shorthand tokens used in queries throughout the suite."""
+    for token, value in _TOKENS.items():
+        expr = expr.replace(token, value)
+    return " ".join(expr.split())
+
+
+# ------------------------------------------------------------------ targets
+
+def prom(expr, legend="", instant=False, fmt=None, exemplar=False):
+    t = {
+        "datasource": PROM,
+        "expr": expand(expr),
+        "legendFormat": legend or "__auto",
+        "editorMode": "code",
+        "range": not instant,
+        "instant": instant,
+    }
+    if fmt:
+        t["format"] = fmt
+    if exemplar:
+        t["exemplar"] = True
+    return t
+
+
+def loki(expr, legend="", instant=False, max_lines=None):
+    t = {
+        "datasource": LOKI,
+        "expr": " ".join(expr.split()),
+        "legendFormat": legend,
+        "editorMode": "code",
+        "queryType": "instant" if instant else "range",
+    }
+    if max_lines:
+        t["maxLines"] = max_lines
+    return t
+
+
+def traceql(query, limit=20):
+    return {
+        "datasource": TEMPO,
+        "queryType": "traceql",
+        "query": query,
+        "limit": limit,
+        "tableType": "traces",
+        "filters": [],
+    }
+
+
+# ------------------------------------------------------------ field helpers
+
+def thresholds(*steps):
+    """thresholds((None, GREEN), (0.5, RED)) - the first step is the base."""
+    return {"mode": "absolute", "steps": [{"color": c, "value": v} for v, c in steps]}
+
+
+def color(name, colour, regex=False):
+    """Pin a series to a semantic colour."""
+    return {
+        "matcher": {"id": "byRegexp" if regex else "byName", "options": name},
+        "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": colour}}],
+    }
+
+
+def dashed(name, colour):
+    """Render a series as a dashed reference line (objectives, limits)."""
+    return {
+        "matcher": {"id": "byName", "options": name},
+        "properties": [
+            {"id": "color", "value": {"mode": "fixed", "fixedColor": colour}},
+            {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [8, 6]}},
+            {"id": "custom.fillOpacity", "value": 0},
+            {"id": "custom.lineWidth", "value": 1},
+        ],
+    }
+
+
+def value_map(mapping):
+    """value_map({"1": ("Up", GREEN), "0": ("Down", RED)})"""
+    return [{
+        "type": "value",
+        "options": {k: {"text": text, "color": colour, "index": i}
+                    for i, (k, (text, colour)) in enumerate(mapping.items())},
+    }]
+
+
+STATUS_COLORS = [color("2xx", GREEN), color("3xx", BLUE), color("4xx", YELLOW), color("5xx", RED)]
+LEVEL_COLORS = [color("error", RED), color("warn", YELLOW), color("info", GREEN),
+                color("debug", BLUE), color("unknown", GREY)]
+
+
+# ------------------------------------------------------------------- panels
+
+def _panel(kind, title, targets, desc="", **extra):
+    targets = [dict(t, refId=chr(ord("A") + i)) for i, t in enumerate(targets)]
+    p = {"type": kind, "title": title, "description": desc, "targets": targets}
+    if targets:
+        p["datasource"] = targets[0]["datasource"]
+    p.update(extra)
+    return p
+
+
+def _defaults(unit, thr=None, decimals=None, min_=None, max_=None, mappings=(), no_value=None, **custom):
+    d = {"unit": unit, "mappings": list(mappings), "thresholds": thr or thresholds((None, GREEN))}
+    for key, val in (("decimals", decimals), ("min", min_), ("max", max_), ("noValue", no_value)):
+        if val is not None:
+            d[key] = val
+    if custom:
+        d["custom"] = custom
+    return d
+
+
+def timeseries(title, targets, unit="short", desc="", stack=False, bars=False, fill=12, min_=0, max_=None,
+               decimals=None, legend="table", calcs=("mean", "max", "lastNotNull"), thr=None,
+               thr_style="off", overrides=(), log=False, palette=True):
+    defaults = _defaults(
+        unit, thr, decimals, min_, max_,
+        drawStyle="bars" if bars else "line",
+        lineInterpolation="linear",
+        lineWidth=1,
+        fillOpacity=80 if bars else (40 if stack else fill),
+        gradientMode="none" if (bars or stack) else "opacity",
+        showPoints="never",
+        pointSize=4,
+        spanNulls=False,
+        stacking={"mode": "normal" if stack else "none", "group": "A"},
+        thresholdsStyle={"mode": thr_style},
+        scaleDistribution={"type": "log", "log": 10} if log else {"type": "linear"},
+        axisBorderShow=False,
+    )
+    defaults["color"] = {"mode": "palette-classic" if palette else "thresholds"}
+    return _panel(
+        "timeseries", title, targets, desc,
+        fieldConfig={"defaults": defaults, "overrides": list(overrides)},
+        options={
+            "legend": {
+                "showLegend": legend != "hidden",
+                "displayMode": "table" if legend == "table" else "list",
+                "placement": "bottom",
+                "calcs": list(calcs) if legend == "table" else [],
+            },
+            "tooltip": {"mode": "multi", "sort": "desc"},
+        },
+    )
+
+
+def stat(title, targets, unit="short", desc="", thr=None, colour="value", graph="area", decimals=None,
+         mappings=(), calc="lastNotNull", text="auto", no_value=None, min_=None, max_=None):
+    return _panel(
+        "stat", title, targets, desc,
+        fieldConfig={"defaults": _defaults(unit, thr, decimals, min_, max_, mappings, no_value), "overrides": []},
+        options={
+            "reduceOptions": {"calcs": [calc], "fields": "", "values": False},
+            "colorMode": colour,
+            "graphMode": graph,
+            "textMode": text,
+            "justifyMode": "center",
+            "orientation": "auto",
+            "wideLayout": True,
+        },
+    )
+
+
+def gauge(title, targets, unit="percentunit", desc="", thr=None, min_=0, max_=1, decimals=None):
+    return _panel(
+        "gauge", title, targets, desc,
+        fieldConfig={"defaults": _defaults(unit, thr, decimals, min_, max_), "overrides": []},
+        options={
+            "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+            "showThresholdLabels": False,
+            "showThresholdMarkers": True,
+        },
+    )
+
+
+def bargauge(title, targets, unit="short", desc="", thr=None, decimals=None, colour_mode="continuous-BlPu",
+             overrides=(), no_value=None):
+    defaults = _defaults(unit, thr, decimals, min_=0, no_value=no_value)
+    defaults["color"] = {"mode": colour_mode}
+    return _panel(
+        "bargauge", title, targets, desc,
+        fieldConfig={"defaults": defaults, "overrides": list(overrides)},
+        options={
+            "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+            "orientation": "horizontal",
+            "displayMode": "gradient",
+            "valueMode": "color",
+            "showUnfilled": True,
+            "namePlacement": "auto",
+            "minVizHeight": 14,
+            "maxVizHeight": 28,
+            "sizing": "auto",
+        },
+    )
+
+
+def heatmap(title, targets, desc="", unit="s"):
+    return _panel(
+        "heatmap", title, targets, desc,
+        fieldConfig={"defaults": {"custom": {"hideFrom": {"legend": False, "tooltip": False, "viz": False}}},
+                     "overrides": []},
+        options={
+            "calculate": False,
+            "cellGap": 1,
+            "cellValues": {"unit": "reqps", "decimals": 2},
+            "color": {"mode": "scheme", "scheme": "Turbo", "steps": 64, "reverse": False, "exponent": 0.5,
+                      "fill": "dark-orange", "scale": "exponential"},
+            "exemplars": {"color": "rgba(255,255,255,0.9)"},
+            "filterValues": {"le": 1e-9},
+            "legend": {"show": True},
+            "rowsFrame": {"layout": "auto"},
+            "showValue": "never",
+            "tooltip": {"mode": "single", "showColorScale": True, "yHistogram": True},
+            "yAxis": {"axisPlacement": "left", "unit": unit, "reverse": False},
+        },
+    )
+
+
+def table(title, targets, columns, desc="", hide=("Time",), sort=None, merge=True):
+    """columns: [(field, display name, {unit, decimals, cell, thr, width, mappings, min, max})]"""
+    overrides, order = [], {}
+    for i, (field, name, opts) in enumerate(columns):
+        order[field] = i
+        props = [{"id": "displayName", "value": name}]
+        for key in ("unit", "decimals", "min", "max", "mappings"):
+            if key in opts:
+                props.append({"id": key, "value": opts[key]})
+        if "thr" in opts:
+            props.append({"id": "thresholds", "value": opts["thr"]})
+        if "width" in opts:
+            props.append({"id": "custom.width", "value": opts["width"]})
+        cell = opts.get("cell")
+        if cell == "gauge":
+            props.append({"id": "custom.cellOptions",
+                          "value": {"type": "gauge", "mode": "gradient", "valueDisplayMode": "text"}})
+            props.append({"id": "color", "value": {"mode": opts.get("scheme", "continuous-BlPu")}})
+        elif cell == "bg":
+            props.append({"id": "custom.cellOptions", "value": {"type": "color-background", "mode": "basic"}})
+        elif cell == "text":
+            props.append({"id": "custom.cellOptions", "value": {"type": "color-text"}})
+        overrides.append({"matcher": {"id": "byName", "options": field}, "properties": props})
+
+    transformations = [{"id": "merge", "options": {}}] if merge else []
+    transformations.append({
+        "id": "organize",
+        "options": {"excludeByName": {h: True for h in hide}, "indexByName": order, "renameByName": {}},
+    })
+    options = {"showHeader": True, "cellHeight": "sm", "footer": {"show": False}}
+    if sort:
+        options["sortBy"] = [{"displayName": sort, "desc": True}]
+    return _panel(
+        "table", title, targets, desc,
+        fieldConfig={"defaults": {"custom": {"align": "auto", "filterable": False,
+                                             "cellOptions": {"type": "auto"}, "inspect": False},
+                                  "thresholds": thresholds((None, GREEN)), "mappings": []},
+                     "overrides": overrides},
+        options=options,
+        transformations=transformations,
+    )
+
+
+def traces(title, query, desc="", limit=20):
+    """A table of traces matching a TraceQL query; rows link to the trace view."""
+    return _panel(
+        "table", title, [traceql(query, limit)], desc,
+        fieldConfig={"defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}},
+                     "overrides": []},
+        options={"showHeader": True, "cellHeight": "sm", "footer": {"show": False}},
+    )
+
+
+def logs(title, expr, desc="", max_lines=300):
+    return _panel(
+        "logs", title, [loki(expr, max_lines=max_lines)], desc,
+        options={
+            "showTime": True,
+            "showLabels": False,
+            "showCommonLabels": False,
+            "wrapLogMessage": True,
+            "prettifyLogMessage": False,
+            "enableLogDetails": True,
+            "enableInfiniteScrolling": False,
+            "dedupStrategy": "none",
+            "sortOrder": "Descending",
+        },
+    )
+
+
+def state_timeline(title, targets, mappings, desc="", show_value="never"):
+    return _panel(
+        "state-timeline", title, targets, desc,
+        fieldConfig={"defaults": {"mappings": mappings, "thresholds": thresholds((None, GREY)),
+                                  "color": {"mode": "thresholds"},
+                                  "custom": {"fillOpacity": 85, "lineWidth": 0, "spanNulls": False}},
+                     "overrides": []},
+        options={"mergeValues": True, "showValue": show_value, "rowHeight": 0.85, "alignValue": "center",
+                 "legend": {"showLegend": False, "displayMode": "list", "placement": "bottom"},
+                 "tooltip": {"mode": "single", "sort": "none"}},
+    )
+
+
+def nodegraph(title, desc=""):
+    return _panel("nodeGraph", title, [{"datasource": TEMPO, "queryType": "serviceMap", "limit": 20,
+                                         "tableType": "traces", "filters": []}], desc, options={})
+
+
+def text(content, title=""):
+    p = _panel("text", title, [], options={"mode": "markdown", "content": content.strip() + "\n"})
+    p["transparent"] = True
+    return p
+
+
+# ---------------------------------------------------------------- variables
+
+def query_var(name, label, query, datasource=PROM, multi=True, default=None, all_value=".*"):
+    v = {
+        "name": name, "label": label, "type": "query", "datasource": datasource,
+        "query": query, "definition": query,
+        "refresh": 2, "sort": 1, "multi": multi, "includeAll": multi, "options": [],
+    }
+    if multi:
+        v["allValue"] = all_value
+    if default is None:
+        v["current"] = {"selected": True, "text": ["All"], "value": ["$__all"]}
+    else:
+        v["current"] = {"selected": True, "text": default, "value": default}
+    return v
+
+
+def textbox_var(name, label):
+    return {"name": name, "label": label, "type": "textbox", "query": "",
+            "current": {"selected": False, "text": "", "value": ""},
+            "options": [{"selected": True, "text": "", "value": ""}]}
+
+
+# --------------------------------------------------------------- dashboards
+
+SUITE_TAG = "sre-suite"
+
+# Context that should be visible on every time series in the suite: was a
+# chaos experiment running, was someone paged, did the process restart?
+ANNOTATIONS = [
+    {"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": True, "hide": True,
+     "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"},
+    {"datasource": PROM, "enable": True, "name": "Chaos experiments", "iconColor": PURPLE,
+     "expr": 'snip_chaos_active{job="snip"} == 1', "step": "15s",
+     "titleFormat": "Chaos experiment", "textFormat": "Fault injection active - errors here are intentional"},
+    {"datasource": PROM, "enable": True, "name": "Paging alerts", "iconColor": RED,
+     "expr": 'ALERTS{alertstate="firing", severity="page"}', "step": "15s",
+     "titleFormat": "{{alertname}}", "textFormat": "{{service}} {{slo}}", "tagKeys": "severity,slo"},
+    {"datasource": PROM, "enable": True, "name": "Restarts", "iconColor": BLUE,
+     "expr": 'time() - process_start_time_seconds{job="snip"} < 30', "step": "15s",
+     "titleFormat": "snip (re)started", "textFormat": "{{instance}}"},
+]
+
+NAV = [{"type": "dashboards", "tags": [SUITE_TAG], "asDropdown": False, "title": "SRE suite",
+        "icon": "external link", "includeVars": False, "keepTime": True, "targetBlank": False}]
+
+
+class Dashboard:
+    def __init__(self, uid, title, path, description, tags=(), variables=(), time_from="now-30m", refresh="10s"):
+        self.uid, self.title, self.path, self.description = uid, title, path, description
+        self.tags = [SUITE_TAG, *tags]
+        self.variables = list(variables)
+        self.time_from, self.refresh = time_from, refresh
+        self.panels = []
+        self._x = self._y = self._line_h = 0
+        self._id = 0
+
+    def _newline(self):
+        if self._x:
+            self._y += self._line_h
+            self._x = self._line_h = 0
+
+    def row(self, title):
+        self._newline()
+        self._id += 1
+        self.panels.append({"type": "row", "id": self._id, "title": title, "collapsed": False, "panels": [],
+                            "gridPos": {"h": 1, "w": 24, "x": 0, "y": self._y}})
+        self._y += 1
+
+    def add(self, panel, w, h):
+        if self._x + w > 24:
+            self._newline()
+        self._id += 1
+        panel = dict(panel, id=self._id, gridPos={"h": h, "w": w, "x": self._x, "y": self._y})
+        self.panels.append(panel)
+        self._x += w
+        self._line_h = max(self._line_h, h)
+
+    def build(self):
+        self._validate()
+        return {
+            "uid": self.uid,
+            "title": self.title,
+            "description": self.description,
+            "tags": self.tags,
+            "timezone": "browser",
+            "editable": True,
+            "graphTooltip": 1,  # shared crosshair: correlate panels by eye
+            "refresh": self.refresh,
+            "time": {"from": self.time_from, "to": "now"},
+            "timepicker": {"refresh_intervals": ["5s", "10s", "30s", "1m", "5m", "15m"]},
+            "schemaVersion": 39,
+            "version": 1,
+            "fiscalYearStartMonth": 0,
+            "liveNow": False,
+            "weekStart": "",
+            "annotations": {"list": ANNOTATIONS},
+            "links": NAV,
+            "templating": {"list": self.variables},
+            "panels": self.panels,
+        }
+
+    def _validate(self):
+        ids = [p["id"] for p in self.panels]
+        assert len(ids) == len(set(ids)), f"{self.uid}: duplicate panel ids"
+        for p in self.panels:
+            g = p["gridPos"]
+            assert g["x"] + g["w"] <= 24, f"{self.uid}: panel {p['title']!r} overflows the grid"
+            if p["type"] in ("row", "text"):
+                continue
+            assert p["title"], f"{self.uid}: panel {p['id']} has no title"
+            assert p["targets"], f"{self.uid}: panel {p['title']!r} has no targets"
+            for t in p["targets"]:
+                assert t.get("datasource", {}).get("uid"), f"{self.uid}: {p['title']!r} target lacks a datasource"
+                for token in _TOKENS:
+                    assert token not in t.get("expr", ""), f"{self.uid}: {p['title']!r} has an unexpanded {token}"

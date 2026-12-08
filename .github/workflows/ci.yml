@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same ref makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Three independent jobs run in parallel so wall-clock time is the slowest
+# job, not the sum. Nothing here builds a container image: every check runs
+# on files, which is what keeps the pipeline well under a minute.
+jobs:
+  app:
+    name: app (vet, test, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: go build ./...
+
+  dashboards:
+    name: dashboards (generated JSON is in sync)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      # The generator validates the model (ids, grid, datasources) and
+      # --check fails if someone edited JSON by hand or forgot to regenerate.
+      - run: python3 dashboards/generate.py --check
+      - run: python3 -m py_compile dashboards/generate.py dashboards/lib.py scripts/smoke.py
+
+  config:
+    name: config (prometheus rules, alertmanager, compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config
+        run: docker compose config --quiet
+      - name: promtool + amtool
+        run: |
+          # Same image versions as docker-compose.yml, checked in parallel.
+          prom=$(grep -oE 'prom/prometheus:[^ ]+' docker-compose.yml)
+          am=$(grep -oE 'prom/alertmanager:[^ ]+' docker-compose.yml)
+          docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool "$prom" check config /etc/prometheus/prometheus.yml &
+          p1=$!
+          docker run --rm -v "$PWD/observability/alertmanager:/etc/alertmanager:ro" \
+            --entrypoint amtool "$am" check-config /etc/alertmanager/alertmanager.yml &
+          p2=$!
+          wait $p1
+          wait $p2

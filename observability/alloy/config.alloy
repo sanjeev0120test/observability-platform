@@ -1,0 +1,125 @@
+// Grafana Alloy: the single telemetry pipeline for the stack.
+//
+//   container stdout --> parse --> label/level normalise --> Loki
+//   OTLP traces      --> batch --------------------------> Tempo
+//
+// Workloads only know about Alloy. Backends can be swapped, sampled or
+// duplicated here without touching application code.
+
+logging {
+  level  = "info"
+  format = "logfmt"
+}
+
+// ------------------------------------------------------------------ logs
+
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "5s"
+
+  // Only this compose project; never slurp unrelated containers.
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=observability-platform"]
+  }
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.relabel.containers.output
+  labels        = {cluster = "local"}
+  forward_to    = [loki.process.normalise.receiver]
+  refresh_interval = "5s"
+}
+
+loki.process "normalise" {
+  forward_to = [loki.write.loki.receiver]
+
+  // The Go services log JSON.
+  stage.match {
+    selector = "{service=~\"snip|loadgen\"}"
+
+    stage.json {
+      expressions = {level = "level", trace_id = "trace_id", ts = "time"}
+    }
+    stage.timestamp {
+      source = "ts"
+      format = "RFC3339Nano"
+    }
+  }
+
+  // Everything else in the stack logs logfmt.
+  stage.match {
+    selector = "{service!~\"snip|loadgen\"}"
+
+    stage.logfmt {
+      mapping = {level = "level"}
+    }
+  }
+
+  // One consistent, low-cardinality `level` label across every component.
+  stage.template {
+    source   = "level"
+    template = "{{ $l := ToLower .Value }}{{ if eq $l \"warning\" }}warn{{ else if eq $l \"err\" }}error{{ else if $l }}{{ $l }}{{ else }}unknown{{ end }}"
+  }
+  stage.labels {
+    values = {level = ""}
+  }
+
+  // trace_id is unbounded, so it is structured metadata rather than a label:
+  // still queryable (`| trace_id="..."`) without exploding the index.
+  stage.structured_metadata {
+    values = {trace_id = ""}
+  }
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+  external_labels = {environment = "local"}
+}
+
+// ---------------------------------------------------------------- traces
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  timeout = "2s"
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}
