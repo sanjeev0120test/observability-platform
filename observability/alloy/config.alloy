@@ -1,17 +1,94 @@
-// Grafana Alloy: the single telemetry pipeline for the stack.
+// Grafana Alloy: the single telemetry collector for the stack.
 //
-//   container stdout --> parse --> label/level normalise --> Loki
-//   OTLP traces      --> batch --------------------------> Tempo
+//   OTLP (traces, metrics, logs) --> memory_limiter --> batch --+--> Tempo       (OTLP/gRPC)
+//                                                               +--> Prometheus  (OTLP/HTTP)
+//                                                               +--> Loki        (OTLP/HTTP)
+//   infrastructure container stdout ------------------------------> Loki
+//   pprof endpoints (pull) ---------------------------------------> Pyroscope
+//   host /proc and /sys ------------------------------------------> Prometheus  (remote write)
 //
-// Workloads only know about Alloy. Backends can be swapped, sampled or
-// duplicated here without touching application code.
+// Workloads only know one address: alloy:4318. Backends can be swapped,
+// sampled or duplicated here without touching application code.
 
 logging {
   level  = "info"
   format = "logfmt"
 }
 
-// ------------------------------------------------------------------ logs
+// ============================================================ OTLP pipeline
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces  = [otelcol.processor.memory_limiter.default.input]
+    metrics = [otelcol.processor.memory_limiter.default.input]
+    logs    = [otelcol.processor.memory_limiter.default.input]
+  }
+}
+
+// First in the chain, as the collector guidance requires: when memory is
+// short the collector refuses data (clients retry) instead of being OOM-killed
+// and losing everything it had buffered.
+otelcol.processor.memory_limiter "default" {
+  check_interval = "1s"
+  limit          = "384MiB"
+  spike_limit    = "96MiB"
+  output {
+    traces  = [otelcol.processor.batch.default.input]
+    metrics = [otelcol.processor.batch.default.input]
+    logs    = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  timeout             = "2s"
+  send_batch_size     = 2048
+  send_batch_max_size = 4096
+  output {
+    traces  = [otelcol.exporter.otlp.tempo.input]
+    metrics = [otelcol.exporter.otlphttp.prometheus.input]
+    logs    = [otelcol.exporter.otlphttp.loki.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}
+
+// Prometheus ingests OTLP natively; resource attributes are promoted to
+// labels by Prometheus itself (see prometheus.yml), not rewritten here.
+//
+// One queue consumer keeps metric batches in the order they were produced,
+// including across retries, so Prometheus never has to accept out-of-order
+// samples (see the note on out-of-order ingestion in prometheus.yml).
+otelcol.exporter.otlphttp "prometheus" {
+  client {
+    endpoint = "http://prometheus:9090/api/v1/otlp"
+  }
+  sending_queue {
+    num_consumers = 1
+  }
+}
+
+// Loki ingests OTLP natively: resource attributes become index labels or
+// structured metadata according to loki.yml, and trace context is preserved.
+otelcol.exporter.otlphttp "loki" {
+  client {
+    endpoint = "http://loki:3100/otlp"
+  }
+}
+
+// ==================================== infrastructure logs (container stdout)
 
 discovery.docker "containers" {
   host             = "unix:///var/run/docker.sock"
@@ -24,66 +101,47 @@ discovery.docker "containers" {
   }
 }
 
-discovery.relabel "containers" {
+discovery.relabel "infra_logs" {
   targets = discovery.docker.containers.targets
 
+  // snip and loadgen ship their logs over OTLP. Tailing their stdout as well
+  // would store every record twice.
   rule {
     source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
-    target_label  = "service"
+    regex         = "snip|loadgen"
+    action        = "drop"
   }
+  // Same label name Loki gives OTLP logs, so one selector covers everything.
   rule {
-    source_labels = ["__meta_docker_container_name"]
-    regex         = "/(.*)"
-    target_label  = "container"
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service_name"
   }
 }
 
-loki.source.docker "containers" {
-  host          = "unix:///var/run/docker.sock"
-  targets       = discovery.relabel.containers.output
-  labels        = {cluster = "local"}
-  forward_to    = [loki.process.normalise.receiver]
+loki.source.docker "infra" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.infra_logs.output
+  labels           = {deployment_environment_name = "local"}
+  forward_to       = [loki.process.infra.receiver]
   refresh_interval = "5s"
 }
 
-loki.process "normalise" {
+loki.process "infra" {
   forward_to = [loki.write.loki.receiver]
 
-  // The Go services log JSON.
+  // Known-benign noise is dropped here, once, with a counted reason, rather
+  // than being filtered out of every dashboard and alert downstream.
+  //
+  // Tempo's backend worker long-polls its scheduler for compaction jobs and
+  // logs every empty poll ("no jobs found") at error level, four times a
+  // minute. An idle scheduler is the normal state of a small installation.
   stage.match {
-    selector = "{service=~\"snip|loadgen\"}"
+    selector = "{service_name=\"tempo\"}"
 
-    stage.json {
-      expressions = {level = "level", trace_id = "trace_id", ts = "time"}
+    stage.drop {
+      expression          = "no jobs found"
+      drop_counter_reason = "tempo_idle_scheduler_poll"
     }
-    stage.timestamp {
-      source = "ts"
-      format = "RFC3339Nano"
-    }
-  }
-
-  // Everything else in the stack logs logfmt.
-  stage.match {
-    selector = "{service!~\"snip|loadgen\"}"
-
-    stage.logfmt {
-      mapping = {level = "level"}
-    }
-  }
-
-  // One consistent, low-cardinality `level` label across every component.
-  stage.template {
-    source   = "level"
-    template = "{{ $l := ToLower .Value }}{{ if eq $l \"warning\" }}warn{{ else if eq $l \"err\" }}error{{ else if $l }}{{ $l }}{{ else }}unknown{{ end }}"
-  }
-  stage.labels {
-    values = {level = ""}
-  }
-
-  // trace_id is unbounded, so it is structured metadata rather than a label:
-  // still queryable (`| trace_id="..."`) without exploding the index.
-  stage.structured_metadata {
-    values = {trace_id = ""}
   }
 }
 
@@ -91,35 +149,93 @@ loki.write "loki" {
   endpoint {
     url = "http://loki:3100/loki/api/v1/push"
   }
-  external_labels = {environment = "local"}
 }
 
-// ---------------------------------------------------------------- traces
+// ================================================== continuous profiling
 
-otelcol.receiver.otlp "default" {
-  grpc {
-    endpoint = "0.0.0.0:4317"
-  }
-  http {
-    endpoint = "0.0.0.0:4318"
-  }
-  output {
-    traces = [otelcol.processor.batch.default.input]
-  }
-}
+// Pull-based profiling needs nothing from a Go service beyond net/http/pprof,
+// which every component of this stack already serves.
+pyroscope.scrape "go" {
+  targets = [
+    {"__address__" = "snip:6060", "service_name" = "snip"},
+    {"__address__" = "prometheus:9090", "service_name" = "prometheus"},
+    {"__address__" = "loki:3100", "service_name" = "loki"},
+    {"__address__" = "tempo:3200", "service_name" = "tempo"},
+    {"__address__" = "localhost:12345", "service_name" = "alloy"},
+  ]
+  forward_to      = [pyroscope.write.default.receiver]
+  scrape_interval = "15s"
 
-otelcol.processor.batch "default" {
-  timeout = "2s"
-  output {
-    traces = [otelcol.exporter.otlp.tempo.input]
-  }
-}
-
-otelcol.exporter.otlp "tempo" {
-  client {
-    endpoint = "tempo:4317"
-    tls {
-      insecure = true
+  profiling_config {
+    profile.process_cpu {
+      enabled = true
     }
+    profile.memory {
+      enabled = true
+    }
+    profile.goroutine {
+      enabled = true
+    }
+    profile.mutex {
+      enabled = false
+    }
+    profile.block {
+      enabled = false
+    }
+    profile.fgprof {
+      enabled = false
+    }
+  }
+}
+
+pyroscope.write "default" {
+  endpoint {
+    url = "http://pyroscope:4040"
+  }
+  external_labels = {deployment_environment_name = "local"}
+}
+
+// ============================================================ host metrics
+
+prometheus.exporter.unix "host" {
+  rootfs_path = "/host"
+  procfs_path = "/host/proc"
+  sysfs_path  = "/host/sys"
+
+  set_collectors = ["cpu", "meminfo", "loadavg", "filesystem", "diskstats", "netdev", "pressure", "vmstat", "uname", "time", "stat", "filefd"]
+
+  filesystem {
+    fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|tmpfs|9p|fuse.*)$"
+    mount_points_exclude = "^/(dev|proc|run|sys|var/lib/docker/.+|mnt/host/.+)($|/)"
+  }
+}
+
+prometheus.scrape "host" {
+  targets         = prometheus.exporter.unix.host.targets
+  job_name        = "node"
+  scrape_interval = "15s"
+  forward_to      = [prometheus.relabel.host.receiver]
+}
+
+prometheus.relabel "host" {
+  forward_to = [prometheus.remote_write.prometheus.receiver]
+
+  rule {
+    target_label = "job"
+    replacement  = "node"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = "docker-host"
+  }
+  rule {
+    target_label = "tier"
+    replacement  = "infrastructure"
+  }
+}
+
+prometheus.remote_write "prometheus" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
   }
 }

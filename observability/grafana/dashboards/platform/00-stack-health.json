@@ -1,11 +1,11 @@
 {
-  "uid": "go-runtime",
-  "title": "Snip / Go Runtime & Resources",
-  "description": "Process-level saturation (the U and S of USE): CPU, memory, garbage collection, goroutines and file descriptors. Works for any Go process in the stack - pick it with the Job variable.",
+  "uid": "obs-stack",
+  "title": "Platform / Stack Health",
+  "description": "Can the dashboards be trusted? One screen for the health of every component that collects, stores, queries or alerts on telemetry, and for the flow of each signal through them.",
   "tags": [
     "sre-suite",
-    "snip",
-    "runtime"
+    "platform",
+    "meta"
   ],
   "timezone": "browser",
   "editable": true,
@@ -79,21 +79,53 @@
         "enable": true,
         "name": "Restarts",
         "iconColor": "blue",
-        "expr": "time() - process_start_time_seconds{job=\"snip\"} < 30",
+        "expr": "process_uptime_seconds{job=\"snip\"} < 45",
         "step": "15s",
         "titleFormat": "snip (re)started",
-        "textFormat": "{{instance}}"
+        "textFormat": "version {{service_version}} on {{instance}}"
       }
     ]
   },
   "links": [
     {
+      "type": "link",
+      "title": "SRE Home",
+      "url": "/d/sre-home",
+      "icon": "home",
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
       "type": "dashboards",
       "tags": [
-        "sre-suite"
+        "service"
       ],
-      "asDropdown": false,
-      "title": "SRE suite",
+      "asDropdown": true,
+      "title": "Service",
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "dashboards",
+      "tags": [
+        "reliability"
+      ],
+      "asDropdown": true,
+      "title": "Reliability",
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "dashboards",
+      "tags": [
+        "platform"
+      ],
+      "asDropdown": true,
+      "title": "Platform",
       "icon": "external link",
       "includeVars": false,
       "keepTime": true,
@@ -101,35 +133,13 @@
     }
   ],
   "templating": {
-    "list": [
-      {
-        "name": "job",
-        "label": "Job",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "prometheus"
-        },
-        "query": "label_values(go_goroutines, job)",
-        "definition": "label_values(go_goroutines, job)",
-        "refresh": 2,
-        "sort": 1,
-        "multi": false,
-        "includeAll": false,
-        "options": [],
-        "current": {
-          "selected": true,
-          "text": "snip",
-          "value": "snip"
-        }
-      }
-    ]
+    "list": []
   },
   "panels": [
     {
       "type": "row",
       "id": 1,
-      "title": "Process",
+      "title": "Is the platform healthy?",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -141,20 +151,32 @@
     },
     {
       "type": "stat",
-      "title": "Uptime",
-      "description": "Time since the process started. A small number during an incident means it restarted.",
+      "title": "Components up",
+      "description": "Scrape targets in the observability tier that are up, out of the total.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "time() - max(process_start_time_seconds{job=\"$job\"})",
+          "expr": "count(up{tier=\"observability\"} == 1)",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": false,
           "instant": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(up{tier=\"observability\"})",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "refId": "B"
         }
       ],
       "datasource": {
@@ -163,7 +185,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "dtdurations",
+          "unit": "none",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -173,8 +195,7 @@
                 "value": null
               }
             ]
-          },
-          "decimals": 1
+          }
         },
         "overrides": []
       },
@@ -203,16 +224,16 @@
     },
     {
       "type": "stat",
-      "title": "Go version",
-      "description": "Go toolchain the binary was built with.",
+      "title": "Components down",
+      "description": "Components Prometheus cannot scrape.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "go_info{job=\"$job\"}",
-          "legendFormat": "{{version}}",
+          "expr": "count(up{tier=\"observability\"} == 0) or vector(0)",
+          "legendFormat": "__auto",
           "editorMode": "code",
           "range": false,
           "instant": true,
@@ -231,8 +252,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "green",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
               }
             ]
           }
@@ -247,9 +272,9 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
+        "colorMode": "background",
         "graphMode": "none",
-        "textMode": "name",
+        "textMode": "auto",
         "justifyMode": "center",
         "orientation": "auto",
         "wideLayout": true
@@ -264,19 +289,91 @@
     },
     {
       "type": "stat",
-      "title": "CPU cores used",
-      "description": "CPU time consumed per second of wall time. 1.0 is one full core.",
+      "title": "Probes failing",
+      "description": "Components failing their readiness probe.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(process_cpu_seconds_total{job=\"$job\"}[$__rate_interval]))",
+          "expr": "count(probe_success{job=\"probe\", tier=\"observability\"} == 0) or vector(0)",
           "legendFormat": "__auto",
           "editorMode": "code",
-          "range": true,
-          "instant": false,
+          "range": false,
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "links": [
+            {
+              "title": "Synthetic monitoring",
+              "url": "/d/synthetics",
+              "targetBlank": false
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "wideLayout": true
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 1
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Platform alerts",
+      "description": "Alerts firing for the platform tier.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(ALERTS{alertstate=\"firing\", tier=\"platform\", alertname!=\"Watchdog\"}) or vector(0)",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
           "refId": "A"
         }
       ],
@@ -297,15 +394,17 @@
               },
               {
                 "color": "orange",
-                "value": 0.8
-              },
-              {
-                "color": "red",
-                "value": 1.5
+                "value": 1
               }
             ]
           },
-          "decimals": 3
+          "links": [
+            {
+              "title": "Alerts & on-call",
+              "url": "/d/alerts-oncall",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": []
       },
@@ -317,77 +416,8 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "wideLayout": true
-      },
-      "id": 4,
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 8,
-        "y": 1
-      }
-    },
-    {
-      "type": "stat",
-      "title": "Resident memory",
-      "description": "Physical memory held by the process.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(process_resident_memory_bytes{job=\"$job\"})",
-          "legendFormat": "__auto",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "A"
-        }
-      ],
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 500000000.0
-              },
-              {
-                "color": "red",
-                "value": 1000000000.0
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "colorMode": "value",
-        "graphMode": "area",
+        "colorMode": "background",
+        "graphMode": "none",
         "textMode": "auto",
         "justifyMode": "center",
         "orientation": "auto",
@@ -403,84 +433,15 @@
     },
     {
       "type": "stat",
-      "title": "Goroutines",
-      "description": "Live goroutines. Should be flat under steady load; steady growth is a leak.",
+      "title": "Telemetry delivery",
+      "description": "Worst delivery ratio across traces, metrics and logs through the collector over 5 minutes.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(go_goroutines{job=\"$job\"})",
-          "legendFormat": "__auto",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "A"
-        }
-      ],
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 1000
-              },
-              {
-                "color": "red",
-                "value": 5000
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "wideLayout": true
-      },
-      "id": 6,
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 16,
-        "y": 1
-      }
-    },
-    {
-      "type": "stat",
-      "title": "File descriptors used",
-      "description": "Open file descriptors against the limit. At 100% the process cannot accept connections.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "max(process_open_fds{job=\"$job\"} / process_max_fds{job=\"$job\"})",
+          "expr": "1 - max(slo:sli_error:ratio_rate5m{service=\"telemetry-pipeline\"})",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
@@ -500,20 +461,27 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "red",
                 "value": null
               },
               {
                 "color": "orange",
-                "value": 0.6
+                "value": 0.99
               },
               {
-                "color": "red",
-                "value": 0.8
+                "color": "green",
+                "value": 0.999
               }
             ]
           },
-          "decimals": 2
+          "decimals": 2,
+          "links": [
+            {
+              "title": "OpenTelemetry pipeline",
+              "url": "/d/otel-pipeline",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": []
       },
@@ -525,46 +493,33 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
+        "colorMode": "background",
         "graphMode": "area",
         "textMode": "auto",
         "justifyMode": "center",
         "orientation": "auto",
         "wideLayout": true
       },
-      "id": 7,
+      "id": 6,
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 20,
+        "x": 16,
         "y": 1
       }
     },
     {
-      "type": "row",
-      "id": 8,
-      "title": "CPU and memory",
-      "collapsed": false,
-      "panels": [],
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 5
-      }
-    },
-    {
-      "type": "timeseries",
-      "title": "CPU usage",
-      "description": "CPU cores consumed.",
+      "type": "stat",
+      "title": "Worst platform SLO burn (1h)",
+      "description": "Highest 1-hour burn rate among the platform's own SLOs.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(process_cpu_seconds_total{job=\"$job\"}[$__rate_interval]))",
-          "legendFormat": "cores",
+          "expr": "max(slo:burn_rate:ratio_rate1h{tier=\"platform\"})",
+          "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -585,138 +540,71 @@
               {
                 "color": "green",
                 "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "orange",
+                "value": 6
+              },
+              {
+                "color": "red",
+                "value": 14.4
               }
             ]
           },
-          "decimals": 3,
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "fillOpacity": 12,
-            "gradientMode": "opacity",
-            "showPoints": "never",
-            "pointSize": 4,
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            },
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "axisBorderShow": false
-          },
-          "color": {
-            "mode": "palette-classic"
-          }
+          "decimals": 1,
+          "links": [
+            {
+              "title": "SLO scorecard",
+              "url": "/d/slo-overview",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "showLegend": true,
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "mean",
-            "max",
             "lastNotNull"
-          ]
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "auto",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "wideLayout": true
       },
-      "id": 9,
+      "id": 7,
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 6
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 1
       }
     },
     {
-      "type": "timeseries",
-      "title": "Memory",
-      "description": "RSS is what the OS charges the process; heap in use is what Go is actively using. A widening gap is memory not yet returned to the OS.",
+      "type": "state-timeline",
+      "title": "Scrape health",
+      "description": "One row per component. Red is a failed scrape.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(process_resident_memory_bytes{job=\"$job\"})",
-          "legendFormat": "resident (RSS)",
+          "expr": "max by (job) (up{tier=\"observability\"})",
+          "legendFormat": "{{job}}",
           "editorMode": "code",
           "range": true,
           "instant": false,
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_memstats_heap_inuse_bytes{job=\"$job\"})",
-          "legendFormat": "heap in use",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_memstats_heap_alloc_bytes{job=\"$job\"})",
-          "legendFormat": "heap allocated",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_memstats_heap_idle_bytes{job=\"$job\"})",
-          "legendFormat": "heap idle",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "D"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_memstats_stack_inuse_bytes{job=\"$job\"})",
-          "legendFormat": "stack",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "E"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_memstats_next_gc_bytes{job=\"$job\"})",
-          "legendFormat": "next GC target",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "F"
         }
       ],
       "datasource": {
@@ -725,8 +613,155 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes",
-          "mappings": [],
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "up",
+                  "color": "green",
+                  "index": 0
+                },
+                "0": {
+                  "text": "down",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1.0
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "never",
+        "rowHeight": 0.85,
+        "alignValue": "center",
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "id": 8,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      }
+    },
+    {
+      "type": "table",
+      "title": "Components",
+      "description": "Every scraped component with its resource use. Click a component for its runtime detail.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (job) (up{tier=\"observability\"})",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "format": "table",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (job) (rate(process_cpu_seconds_total{tier=\"observability\"}[5m]))",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "format": "table",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (job) (process_resident_memory_bytes{tier=\"observability\"})",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "format": "table",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (job) (go_goroutines{tier=\"observability\"})",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "format": "table",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (job) (time() - process_start_time_seconds{tier=\"observability\"})",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "format": "table",
+          "refId": "E"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false,
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -736,104 +771,265 @@
               }
             ]
           },
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "fillOpacity": 12,
-            "gradientMode": "opacity",
-            "showPoints": "never",
-            "pointSize": 4,
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            },
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "axisBorderShow": false
-          },
-          "color": {
-            "mode": "palette-classic"
-          }
+          "mappings": []
         },
         "overrides": [
           {
             "matcher": {
               "id": "byName",
-              "options": "next GC target"
+              "options": "job"
             },
             "properties": [
               {
+                "id": "displayName",
+                "value": "Component"
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open runtime detail",
+                    "url": "/d/platform-runtime?var-component=${__value.raw}",
+                    "targetBlank": false
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "State"
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "up",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "0": {
+                        "text": "down",
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.width",
+                "value": 70
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "CPU"
+              },
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              },
+              {
+                "id": "custom.width",
+                "value": 130
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "gauge",
+                  "mode": "gradient",
+                  "valueDisplayMode": "text"
+                }
+              },
+              {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#8e8e8e"
+                  "mode": "continuous-BlPu"
                 }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Memory"
               },
               {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    8,
-                    6
-                  ]
-                }
+                "id": "unit",
+                "value": "bytes"
               },
               {
-                "id": "custom.fillOpacity",
+                "id": "decimals",
                 "value": 0
               },
               {
-                "id": "custom.lineWidth",
+                "id": "custom.width",
+                "value": 130
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "gauge",
+                  "mode": "gradient",
+                  "valueDisplayMode": "text"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "continuous-BlPu"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #D"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Goroutines"
+              },
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #E"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Uptime"
+              },
+              {
+                "id": "unit",
+                "value": "dtdurations"
+              },
+              {
+                "id": "decimals",
                 "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 100
               }
             ]
           }
         ]
       },
       "options": {
-        "legend": {
-          "showLegend": true,
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "sortBy": [
+          {
+            "displayName": "Memory",
+            "desc": true
+          }
+        ]
       },
-      "id": 10,
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "job": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5
+            },
+            "renameByName": {}
+          }
+        }
+      ],
+      "id": 9,
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 6
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      }
+    },
+    {
+      "type": "row",
+      "id": 10,
+      "title": "Signal flow: is each kind of telemetry arriving?",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 14
       }
     },
     {
       "type": "timeseries",
-      "title": "Allocation rate",
-      "description": "Heap bytes allocated per second. Allocation pressure drives GC frequency and CPU.",
+      "title": "Metrics: samples appended",
+      "description": "Samples written to Prometheus per second, from scrapes, OTLP and remote write.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(go_memstats_alloc_bytes_total{job=\"$job\"}[$__rate_interval]))",
-          "legendFormat": "bytes allocated",
+          "expr": "sum(rate(prometheus_tsdb_head_samples_appended_total[$__rate_interval]))",
+          "legendFormat": "samples/s",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -846,7 +1042,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps",
+          "unit": "short",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -903,37 +1099,24 @@
       },
       "id": 11,
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 6
-      }
-    },
-    {
-      "type": "row",
-      "id": 12,
-      "title": "Garbage collection and concurrency",
-      "collapsed": false,
-      "panels": [],
-      "gridPos": {
-        "h": 1,
-        "w": 24,
+        "h": 7,
+        "w": 6,
         "x": 0,
-        "y": 14
+        "y": 15
       }
     },
     {
       "type": "timeseries",
-      "title": "GC pause duration",
-      "description": "Stop-the-world pause quantiles. Pauses add directly to tail latency.",
+      "title": "Logs: lines received",
+      "description": "Log lines Loki receives per second. `otlp` is application logs from the SDK; `loki` is container logs tailed by the collector.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (quantile) (go_gc_duration_seconds{job=\"$job\"})",
-          "legendFormat": "q{{quantile}}",
+          "expr": "sum by (format) (rate(loki_distributor_lines_received_total[$__rate_interval]))",
+          "legendFormat": "{{format}}",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -946,7 +1129,94 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 40,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "axisBorderShow": false
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 12,
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 6,
+        "y": 15
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Traces: spans received",
+      "description": "Spans Tempo receives per second.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(tempo_distributor_spans_received_total[$__rate_interval]))",
+          "legendFormat": "spans/s",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -1003,24 +1273,24 @@
       },
       "id": 13,
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
+        "h": 7,
+        "w": 6,
+        "x": 12,
         "y": 15
       }
     },
     {
       "type": "timeseries",
-      "title": "GC cycles",
-      "description": "Garbage collections per second.",
+      "title": "Profiles: received",
+      "description": "Profiles Pyroscope receives per second.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(go_gc_duration_seconds_count{job=\"$job\"}[$__rate_interval]))",
-          "legendFormat": "cycles/s",
+          "expr": "sum(rate(pyroscope_distributor_received_decompressed_bytes_count[$__rate_interval]))",
+          "legendFormat": "profiles/s",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -1033,7 +1303,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "short",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -1090,123 +1360,37 @@
       },
       "id": 14,
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
+        "h": 7,
+        "w": 6,
+        "x": 18,
         "y": 15
       }
     },
     {
-      "type": "timeseries",
-      "title": "Goroutines and OS threads",
-      "description": "Goroutines scale with in-flight work. Threads growing means goroutines are blocking in system calls.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_goroutines{job=\"$job\"})",
-          "legendFormat": "goroutines",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(go_threads{job=\"$job\"})",
-          "legendFormat": "threads",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "B"
-        }
-      ],
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "fillOpacity": 12,
-            "gradientMode": "opacity",
-            "showPoints": "never",
-            "pointSize": 4,
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            },
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "axisBorderShow": false
-          },
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "showLegend": true,
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "type": "row",
       "id": 15,
+      "title": "What the platform costs to run",
+      "collapsed": false,
+      "panels": [],
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 15
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 22
       }
     },
     {
       "type": "timeseries",
-      "title": "Heap objects",
-      "description": "Live objects on the heap. The GC's work is proportional to this.",
+      "title": "CPU by component",
+      "description": "CPU cores used by each component.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(go_memstats_heap_objects{job=\"$job\"})",
-          "legendFormat": "objects",
+          "expr": "sum by (job) (rate(process_cpu_seconds_total{tier=\"observability\"}[$__rate_interval]))",
+          "legendFormat": "{{job}}",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -1219,7 +1403,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -1230,18 +1414,19 @@
               }
             ]
           },
+          "decimals": 3,
           "min": 0,
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "linear",
             "lineWidth": 1,
-            "fillOpacity": 12,
-            "gradientMode": "opacity",
+            "fillOpacity": 40,
+            "gradientMode": "none",
             "showPoints": "never",
             "pointSize": 4,
             "spanNulls": false,
             "stacking": {
-              "mode": "none",
+              "mode": "normal",
               "group": "A"
             },
             "thresholdsStyle": {
@@ -1276,40 +1461,28 @@
       },
       "id": 16,
       "gridPos": {
-        "h": 7,
-        "w": 8,
+        "h": 8,
+        "w": 12,
         "x": 0,
         "y": 23
       }
     },
     {
       "type": "timeseries",
-      "title": "File descriptors",
-      "description": "Open descriptors against the limit.",
+      "title": "Memory by component",
+      "description": "Resident memory of each component.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(process_open_fds{job=\"$job\"})",
-          "legendFormat": "open",
+          "expr": "max by (job) (process_resident_memory_bytes{tier=\"observability\"})",
+          "legendFormat": "{{job}}",
           "editorMode": "code",
           "range": true,
           "instant": false,
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(process_max_fds{job=\"$job\"})",
-          "legendFormat": "limit",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "B"
         }
       ],
       "datasource": {
@@ -1318,140 +1491,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "fillOpacity": 12,
-            "gradientMode": "opacity",
-            "showPoints": "never",
-            "pointSize": 4,
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            },
-            "scaleDistribution": {
-              "type": "log",
-              "log": 10
-            },
-            "axisBorderShow": false
-          },
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "limit"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    8,
-                    6
-                  ]
-                }
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 1
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "showLegend": true,
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "id": 17,
-      "gridPos": {
-        "h": 7,
-        "w": 8,
-        "x": 8,
-        "y": 23
-      }
-    },
-    {
-      "type": "timeseries",
-      "title": "Object allocation and free rate",
-      "description": "Objects allocated and freed per second. Mallocs persistently above frees means the heap is growing.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(rate(go_memstats_mallocs_total{job=\"$job\"}[$__rate_interval]))",
-          "legendFormat": "mallocs",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(rate(go_memstats_frees_total{job=\"$job\"}[$__rate_interval]))",
-          "legendFormat": "frees",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "B"
-        }
-      ],
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
+          "unit": "bytes",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -1467,13 +1507,13 @@
             "drawStyle": "line",
             "lineInterpolation": "linear",
             "lineWidth": 1,
-            "fillOpacity": 12,
-            "gradientMode": "opacity",
+            "fillOpacity": 40,
+            "gradientMode": "none",
             "showPoints": "never",
             "pointSize": 4,
             "spanNulls": false,
             "stacking": {
-              "mode": "none",
+              "mode": "normal",
               "group": "A"
             },
             "thresholdsStyle": {
@@ -1506,12 +1546,148 @@
           "sort": "desc"
         }
       },
-      "id": 18,
+      "id": 17,
       "gridPos": {
-        "h": 7,
-        "w": 8,
-        "x": 16,
+        "h": 8,
+        "w": 12,
+        "x": 12,
         "y": 23
+      }
+    },
+    {
+      "type": "row",
+      "id": 18,
+      "title": "What the platform is saying",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 31
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Warnings and errors by component",
+      "description": "Warn and error records from the stack's own containers.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (service_name) (count_over_time({service_name=~\".+\", service_name!~\"snip|loadgen\"} | detected_level=~\"warn|error\" [$__auto]))",
+          "legendFormat": "{{service_name}}",
+          "editorMode": "code",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "axisBorderShow": false
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 32
+      }
+    },
+    {
+      "type": "logs",
+      "title": "Platform warnings and errors",
+      "description": "Tailed from container stdout by the collector.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\", service_name!~\"snip|loadgen\"} | detected_level=~\"warn|error\"",
+          "legendFormat": "",
+          "editorMode": "code",
+          "queryType": "range",
+          "maxLines": 300,
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": false,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      },
+      "id": 20,
+      "gridPos": {
+        "h": 9,
+        "w": 16,
+        "x": 8,
+        "y": 32
       }
     }
   ]

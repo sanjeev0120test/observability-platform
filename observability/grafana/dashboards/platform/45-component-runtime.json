@@ -1,11 +1,11 @@
 {
-  "uid": "snip-traces",
-  "title": "Snip / Traces & Dependencies",
-  "description": "Distributed tracing: the service map and per-operation RED metrics that Tempo derives from spans, plus direct entry points into slow and failed traces.",
+  "uid": "platform-runtime",
+  "title": "Platform / Component Runtime",
+  "description": "Go runtime and process metrics for any scraped component of the stack, from the classic Prometheus client metrics each one exposes. For the workload, which reports OpenTelemetry runtime metrics instead, use Snip / Runtime & Resources.",
   "tags": [
     "sre-suite",
-    "snip",
-    "traces"
+    "platform",
+    "runtime"
   ],
   "timezone": "browser",
   "editable": true,
@@ -79,21 +79,53 @@
         "enable": true,
         "name": "Restarts",
         "iconColor": "blue",
-        "expr": "time() - process_start_time_seconds{job=\"snip\"} < 30",
+        "expr": "process_uptime_seconds{job=\"snip\"} < 45",
         "step": "15s",
         "titleFormat": "snip (re)started",
-        "textFormat": "{{instance}}"
+        "textFormat": "version {{service_version}} on {{instance}}"
       }
     ]
   },
   "links": [
     {
+      "type": "link",
+      "title": "SRE Home",
+      "url": "/d/sre-home",
+      "icon": "home",
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
       "type": "dashboards",
       "tags": [
-        "sre-suite"
+        "service"
       ],
-      "asDropdown": false,
-      "title": "SRE suite",
+      "asDropdown": true,
+      "title": "Service",
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "dashboards",
+      "tags": [
+        "reliability"
+      ],
+      "asDropdown": true,
+      "title": "Reliability",
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "dashboards",
+      "tags": [
+        "platform"
+      ],
+      "asDropdown": true,
+      "title": "Platform",
       "icon": "external link",
       "includeVars": false,
       "keepTime": true,
@@ -103,29 +135,24 @@
   "templating": {
     "list": [
       {
-        "name": "service",
-        "label": "Service",
+        "name": "component",
+        "label": "Component",
         "type": "query",
         "datasource": {
           "type": "prometheus",
           "uid": "prometheus"
         },
-        "query": "label_values(traces_spanmetrics_calls_total, service)",
-        "definition": "label_values(traces_spanmetrics_calls_total, service)",
+        "query": "label_values(go_goroutines{tier=\"observability\"}, job)",
+        "definition": "label_values(go_goroutines{tier=\"observability\"}, job)",
         "refresh": 2,
         "sort": 1,
-        "multi": true,
-        "includeAll": true,
+        "multi": false,
+        "includeAll": false,
         "options": [],
-        "allValue": ".*",
         "current": {
           "selected": true,
-          "text": [
-            "All"
-          ],
-          "value": [
-            "$__all"
-          ]
+          "text": "prometheus",
+          "value": "prometheus"
         }
       }
     ]
@@ -134,7 +161,7 @@
     {
       "type": "row",
       "id": 1,
-      "title": "Tracing at a glance",
+      "title": "$component",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -146,19 +173,19 @@
     },
     {
       "type": "stat",
-      "title": "Spans per second",
-      "description": "Spans observed by the Tempo metrics generator.",
+      "title": "Scrape",
+      "description": "Whether Prometheus can scrape this component.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(traces_spanmetrics_calls_total{service=~\"$service\"}[$__rate_interval]))",
+          "expr": "max(up{job=\"$component\"})",
           "legendFormat": "__auto",
           "editorMode": "code",
-          "range": true,
-          "instant": false,
+          "range": false,
+          "instant": true,
           "refId": "A"
         }
       ],
@@ -168,7 +195,84 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "none",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "up",
+                  "color": "green",
+                  "index": 0
+                },
+                "0": {
+                  "text": "down",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "wideLayout": true
+      },
+      "id": 2,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Uptime",
+      "description": "Time since the process started.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(time() - process_start_time_seconds{job=\"$component\"})",
+          "legendFormat": "__auto",
+          "editorMode": "code",
+          "range": false,
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dtdurations",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -192,77 +296,7 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "wideLayout": true
-      },
-      "id": 2,
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 0,
-        "y": 1
-      }
-    },
-    {
-      "type": "stat",
-      "title": "Span error rate",
-      "description": "Share of spans that ended with an error status.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "(sum(rate(traces_spanmetrics_calls_total{service=~\"$service\", status_code=\"STATUS_CODE_ERROR\"}[$__rate_interval])) or vector(0)) / sum(rate(traces_spanmetrics_calls_total{service=~\"$service\"}[$__rate_interval]))",
-          "legendFormat": "__auto",
-          "editorMode": "code",
-          "range": true,
-          "instant": false,
-          "refId": "A"
-        }
-      ],
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 0.001
-              },
-              {
-                "color": "red",
-                "value": 0.01
-              }
-            ]
-          },
-          "decimals": 2
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "auto",
         "justifyMode": "center",
         "orientation": "auto",
@@ -278,19 +312,19 @@
     },
     {
       "type": "stat",
-      "title": "p99 server span",
-      "description": "99th percentile duration of server spans, measured from traces.",
+      "title": "Go version",
+      "description": "Go toolchain the component was built with.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(traces_spanmetrics_latency_bucket{service=~\"$service\", span_kind=\"SPAN_KIND_SERVER\"}[$__rate_interval])))",
-          "legendFormat": "__auto",
+          "expr": "max by (version) (go_info{job=\"$component\"})",
+          "legendFormat": "{{version}}",
           "editorMode": "code",
-          "range": true,
-          "instant": false,
+          "range": false,
+          "instant": true,
           "refId": "A"
         }
       ],
@@ -300,26 +334,17 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "none",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "blue",
                 "value": null
-              },
-              {
-                "color": "orange",
-                "value": 0.25
-              },
-              {
-                "color": "red",
-                "value": 0.5
               }
             ]
-          },
-          "decimals": 0
+          }
         },
         "overrides": []
       },
@@ -332,8 +357,8 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
+        "graphMode": "none",
+        "textMode": "name",
         "justifyMode": "center",
         "orientation": "auto",
         "wideLayout": true
@@ -348,15 +373,15 @@
     },
     {
       "type": "stat",
-      "title": "Live traces in Tempo",
-      "description": "Traces currently held in the ingester before being flushed to a block.",
+      "title": "CPU cores",
+      "description": "CPU cores in use.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(tempo_ingester_live_traces)",
+          "expr": "sum(rate(process_cpu_seconds_total{job=\"$component\"}[$__rate_interval]))",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
@@ -370,17 +395,26 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "green",
                 "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
               }
             ]
-          }
+          },
+          "decimals": 3
         },
         "overrides": []
       },
@@ -409,15 +443,15 @@
     },
     {
       "type": "stat",
-      "title": "Spans received",
-      "description": "Spans arriving at Tempo. Should track 'Spans per second'.",
+      "title": "Resident memory",
+      "description": "Physical memory held by the process.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(tempo_distributor_spans_received_total[$__rate_interval]))",
+          "expr": "max(process_resident_memory_bytes{job=\"$component\"})",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
@@ -431,18 +465,25 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "bytes",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "green",
                 "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1000000000.0
+              },
+              {
+                "color": "red",
+                "value": 2000000000.0
               }
             ]
-          },
-          "decimals": 1
+          }
         },
         "overrides": []
       },
@@ -471,15 +512,15 @@
     },
     {
       "type": "stat",
-      "title": "Spans discarded",
-      "description": "Spans Tempo refused (rate limits, oversized traces). Anything above zero means traces are incomplete.",
+      "title": "Goroutines",
+      "description": "Live goroutines.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(tempo_discarded_spans_total[$__rate_interval])) or vector(0)",
+          "expr": "max(go_goroutines{job=\"$component\"})",
           "legendFormat": "__auto",
           "editorMode": "code",
           "range": true,
@@ -493,7 +534,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "short",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -503,12 +544,15 @@
                 "value": null
               },
               {
+                "color": "orange",
+                "value": 5000
+              },
+              {
                 "color": "red",
-                "value": 0.001
+                "value": 20000
               }
             ]
-          },
-          "decimals": 2
+          }
         },
         "overrides": []
       },
@@ -520,7 +564,7 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "background",
+        "colorMode": "value",
         "graphMode": "area",
         "textMode": "auto",
         "justifyMode": "center",
@@ -538,7 +582,7 @@
     {
       "type": "row",
       "id": 8,
-      "title": "Service map and dependencies",
+      "title": "CPU and memory",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -549,47 +593,105 @@
       }
     },
     {
-      "type": "nodeGraph",
-      "title": "Service map",
-      "description": "Built from spans, not configuration: an edge exists because a request actually crossed it. Node colour is the error share; click a node for its RED metrics.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "tempo",
-            "uid": "tempo"
-          },
-          "queryType": "serviceMap",
-          "limit": 20,
-          "tableType": "traces",
-          "filters": [],
-          "refId": "A"
-        }
-      ],
-      "datasource": {
-        "type": "tempo",
-        "uid": "tempo"
-      },
-      "options": {},
-      "id": 9,
-      "gridPos": {
-        "h": 11,
-        "w": 12,
-        "x": 0,
-        "y": 6
-      }
-    },
-    {
       "type": "timeseries",
-      "title": "Requests per dependency edge",
-      "description": "Call rate across each edge of the service map, with failures.",
+      "title": "CPU",
+      "description": "CPU cores consumed (user and system).",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (client, server) (rate(traces_service_graph_request_total[$__rate_interval]))",
-          "legendFormat": "{{client}} -> {{server}}",
+          "expr": "sum(rate(process_cpu_seconds_total{job=\"$component\"}[$__rate_interval]))",
+          "legendFormat": "cores",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 3,
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "axisBorderShow": false
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 9,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 6
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Memory",
+      "description": "What the OS sees (RSS) against what the Go heap holds. The heap is collected when it reaches the next GC target.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(process_resident_memory_bytes{job=\"$component\"})",
+          "legendFormat": "resident (RSS)",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -600,12 +702,36 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (client, server) (rate(traces_service_graph_request_failed_total[$__rate_interval]))",
-          "legendFormat": "{{client}} -> {{server}} failed",
+          "expr": "max(go_memstats_heap_inuse_bytes{job=\"$component\"})",
+          "legendFormat": "heap in use",
           "editorMode": "code",
           "range": true,
           "instant": false,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(go_memstats_heap_alloc_bytes{job=\"$component\"})",
+          "legendFormat": "heap allocated",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(go_memstats_next_gc_bytes{job=\"$component\"})",
+          "legendFormat": "next GC target",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "D"
         }
       ],
       "datasource": {
@@ -614,7 +740,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
+          "unit": "bytes",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -654,16 +780,34 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byRegexp",
-              "options": ".* failed"
+              "id": "byName",
+              "options": "next GC target"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "#8e8e8e"
                 }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
               }
             ]
           }
@@ -687,24 +831,24 @@
       },
       "id": 10,
       "gridPos": {
-        "h": 11,
-        "w": 6,
-        "x": 12,
+        "h": 8,
+        "w": 8,
+        "x": 8,
         "y": 6
       }
     },
     {
       "type": "timeseries",
-      "title": "p95 latency per dependency edge",
-      "description": "Latency as experienced by the caller on each edge.",
+      "title": "Allocation rate",
+      "description": "Heap bytes allocated per second. Allocation is what makes the garbage collector work.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, client, server) (rate(traces_service_graph_request_client_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "{{client}} -> {{server}}",
+          "expr": "sum(rate(go_memstats_alloc_bytes_total{job=\"$component\"}[$__rate_interval]))",
+          "legendFormat": "bytes allocated",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -717,7 +861,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "Bps",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -774,41 +918,53 @@
       },
       "id": 11,
       "gridPos": {
-        "h": 11,
-        "w": 6,
-        "x": 18,
+        "h": 8,
+        "w": 8,
+        "x": 16,
         "y": 6
       }
     },
     {
       "type": "row",
       "id": 12,
-      "title": "RED per operation (span metrics)",
+      "title": "Garbage collection and concurrency",
       "collapsed": false,
       "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 17
+        "y": 14
       }
     },
     {
       "type": "timeseries",
-      "title": "Rate by operation",
-      "description": "Calls per second for each span name.",
+      "title": "GC pause",
+      "description": "Stop-the-world pause per collection. Pauses add directly to tail latency.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (span_name) (rate(traces_spanmetrics_calls_total{service=~\"$service\"}[$__rate_interval]))",
-          "legendFormat": "{{span_name}}",
+          "expr": "max(go_gc_duration_seconds{job=\"$component\", quantile=\"0.5\"})",
+          "legendFormat": "median",
           "editorMode": "code",
           "range": true,
           "instant": false,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(go_gc_duration_seconds{job=\"$component\", quantile=~\"1|1.0\"})",
+          "legendFormat": "max",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "B"
         }
       ],
       "datasource": {
@@ -817,7 +973,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "s",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -833,13 +989,13 @@
             "drawStyle": "line",
             "lineInterpolation": "linear",
             "lineWidth": 1,
-            "fillOpacity": 40,
-            "gradientMode": "none",
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
             "showPoints": "never",
             "pointSize": 4,
             "spanNulls": false,
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
             },
             "thresholdsStyle": {
@@ -877,21 +1033,21 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 18
+        "y": 15
       }
     },
     {
       "type": "timeseries",
-      "title": "Errors by operation",
-      "description": "Failing spans per second for each span name. The deepest failing span is usually the cause.",
+      "title": "GC frequency",
+      "description": "Garbage collections per second.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (span_name) (rate(traces_spanmetrics_calls_total{service=~\"$service\", status_code=\"STATUS_CODE_ERROR\"}[$__rate_interval]))",
-          "legendFormat": "{{span_name}}",
+          "expr": "sum(rate(go_gc_duration_seconds_count{job=\"$component\"}[$__rate_interval]))",
+          "legendFormat": "collections/s",
           "editorMode": "code",
           "range": true,
           "instant": false,
@@ -917,16 +1073,16 @@
           },
           "min": 0,
           "custom": {
-            "drawStyle": "bars",
+            "drawStyle": "line",
             "lineInterpolation": "linear",
             "lineWidth": 1,
-            "fillOpacity": 80,
-            "gradientMode": "none",
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
             "showPoints": "never",
             "pointSize": 4,
             "spanNulls": false,
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
             },
             "thresholdsStyle": {
@@ -964,25 +1120,37 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 18
+        "y": 15
       }
     },
     {
       "type": "timeseries",
-      "title": "p95 duration by operation",
-      "description": "95th percentile span duration for each span name.",
+      "title": "Goroutines and threads",
+      "description": "Goroutines should be stable under steady load. Threads grow when goroutines block in system calls.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{service=~\"$service\"}[$__rate_interval])))",
-          "legendFormat": "{{span_name}}",
+          "expr": "max(go_goroutines{job=\"$component\"})",
+          "legendFormat": "goroutines",
           "editorMode": "code",
           "range": true,
           "instant": false,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(go_threads{job=\"$component\"})",
+          "legendFormat": "OS threads",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "B"
         }
       ],
       "datasource": {
@@ -991,7 +1159,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "short",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -1051,116 +1219,380 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 18
+        "y": 15
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "File descriptors",
+      "description": "Open descriptors against the limit (log scale).",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(process_open_fds{job=\"$component\"})",
+          "legendFormat": "open",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(process_max_fds{job=\"$component\"})",
+          "legendFormat": "limit",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "B"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            },
+            "axisBorderShow": false
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "limit"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 23
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Heap objects",
+      "description": "Objects on the heap. The garbage collector's work scales with this.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(go_memstats_heap_objects{job=\"$component\"})",
+          "legendFormat": "live objects",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "axisBorderShow": false
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 17,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 23
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Network I/O",
+      "description": "Bytes the process receives and sends.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(process_network_receive_bytes_total{job=\"$component\"}[$__rate_interval]))",
+          "legendFormat": "received",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(process_network_transmit_bytes_total{job=\"$component\"}[$__rate_interval]))",
+          "legendFormat": "transmitted",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "refId": "B"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "axisBorderShow": false
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 23
       }
     },
     {
       "type": "row",
-      "id": 16,
-      "title": "Find a trace",
+      "id": 19,
+      "title": "Logs",
       "collapsed": false,
       "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 26
+        "y": 31
       }
     },
     {
-      "type": "table",
-      "title": "Slowest traces",
-      "description": "Spans slower than 150ms in the selected time range.",
+      "type": "logs",
+      "title": "$component warnings and errors",
+      "description": "What the selected component is complaining about.",
       "targets": [
         {
           "datasource": {
-            "type": "tempo",
-            "uid": "tempo"
+            "type": "loki",
+            "uid": "loki"
           },
-          "queryType": "traceql",
-          "query": "{resource.service.name=~\"$service\" && duration>150ms}",
-          "limit": 20,
-          "tableType": "traces",
-          "filters": [],
+          "expr": "{service_name=\"$component\"} | detected_level=~\"warn|error\"",
+          "legendFormat": "",
+          "editorMode": "code",
+          "queryType": "range",
+          "maxLines": 300,
           "refId": "A"
         }
       ],
       "datasource": {
-        "type": "tempo",
-        "uid": "tempo"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "align": "auto",
-            "cellOptions": {
-              "type": "auto"
-            }
-          }
-        },
-        "overrides": []
+        "type": "loki",
+        "uid": "loki"
       },
       "options": {
-        "showHeader": true,
-        "cellHeight": "sm",
-        "footer": {
-          "show": false
-        }
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": false,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
       },
-      "id": 17,
+      "id": 20,
       "gridPos": {
         "h": 9,
-        "w": 12,
+        "w": 24,
         "x": 0,
-        "y": 27
-      }
-    },
-    {
-      "type": "table",
-      "title": "Traces with errors",
-      "description": "Traces containing at least one failed span.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "tempo",
-            "uid": "tempo"
-          },
-          "queryType": "traceql",
-          "query": "{resource.service.name=~\"$service\" && status=error}",
-          "limit": 20,
-          "tableType": "traces",
-          "filters": [],
-          "refId": "A"
-        }
-      ],
-      "datasource": {
-        "type": "tempo",
-        "uid": "tempo"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "align": "auto",
-            "cellOptions": {
-              "type": "auto"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm",
-        "footer": {
-          "show": false
-        }
-      },
-      "id": 18,
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 12,
-        "y": 27
+        "y": 32
       }
     }
   ]

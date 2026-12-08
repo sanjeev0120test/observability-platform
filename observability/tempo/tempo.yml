@@ -13,13 +13,6 @@ distributor:
         http:
           endpoint: 0.0.0.0:4318
 
-ingester:
-  max_block_duration: 5m
-
-compactor:
-  compaction:
-    block_retention: 48h
-
 storage:
   trace:
     backend: local
@@ -34,7 +27,7 @@ storage:
 # so the dependency map and per-operation latency need no extra instrumentation.
 metrics_generator:
   registry:
-    collection_interval: 5s
+    collection_interval: 15s
     external_labels:
       source: tempo
   storage:
@@ -42,19 +35,19 @@ metrics_generator:
     remote_write:
       - url: http://prometheus:9090/api/v1/write
         send_exemplars: true
-  traces_storage:
-    path: /var/tempo/generator/traces
   processor:
     service_graphs:
       wait: 5s
-      peer_attributes: [peer.service, db.name, db.system]
+      # A client span with one of these attributes and no matching server
+      # span is drawn as a virtual node (the in-memory store has no spans).
+      peer_attributes: [peer.service, db.system.name]
     span_metrics:
       histogram_buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
 
 overrides:
   defaults:
     metrics_generator:
-      processors: [service-graphs, span-metrics, local-blocks]
+      processors: [service-graphs, span-metrics]
 
 usage_report:
   reporting_enabled: false

@@ -24,14 +24,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/sanjeev0120test/observability-platform/app/internal/telemetry"
@@ -39,17 +35,29 @@ import (
 
 var version = "dev"
 
+const scope = "github.com/sanjeev0120test/observability-platform/app/cmd/loadgen"
+
+// Bounded attribute keys for the synthetic-traffic metrics.
+const (
+	keyScenario = attribute.Key("loadgen.scenario") // redirect | create | stats | ...
+	keyOutcome  = attribute.Key("loadgen.outcome")  // ok | unexpected_status | server_error | network_error | shed
+)
+
 type generator struct {
 	target string
 	client *http.Client
 	log    *slog.Logger
 	tracer trace.Tracer
 
-	requests *prometheus.CounterVec
-	duration *prometheus.HistogramVec
+	requests metric.Int64Counter
+	duration metric.Float64Histogram
 
 	mu    sync.RWMutex
 	codes []string
+}
+
+func (g *generator) count(ctx context.Context, scenario, outcome string) {
+	g.requests.Add(ctx, 1, metric.WithAttributes(keyScenario.String(scenario), keyOutcome.String(outcome)))
 }
 
 func main() {
@@ -63,53 +71,56 @@ func main() {
 		"duration_s":   int(envDuration("CHAOS_DURATION", time.Minute).Seconds()),
 	}
 
-	log := telemetry.NewLogger(os.Stdout, env("LOG_LEVEL", "info"), "loadgen", version)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	shutdownTracing, err := telemetry.SetupTracing(ctx, "loadgen", version, env("DEPLOY_ENV", "local"), envFloat("TRACE_SAMPLE_RATIO", 1))
+	tel, err := telemetry.Setup(ctx, "loadgen", version)
 	if err != nil {
-		log.Error("tracing setup failed", "error", err.Error())
+		fmt.Fprintln(os.Stderr, "telemetry setup failed:", err)
 		os.Exit(1)
 	}
+	log := tel.Logger
 	defer func() {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = shutdownTracing(sctx)
+		_ = tel.Shutdown(sctx)
 	}()
 
-	reg := prometheus.NewRegistry()
-	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	f := promauto.With(reg)
+	meter := tel.MeterProvider.Meter(scope, metric.WithInstrumentationVersion(version))
+	requests, err := meter.Int64Counter("loadgen.requests",
+		metric.WithUnit("{request}"),
+		metric.WithDescription("Synthetic requests sent, by scenario and outcome."))
+	if err != nil {
+		log.Error("startup failed", "error", err.Error())
+		os.Exit(1)
+	}
+	duration, err := meter.Float64Histogram("loadgen.request.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Client-side latency of synthetic requests, by scenario."))
+	if err != nil {
+		log.Error("startup failed", "error", err.Error())
+		os.Exit(1)
+	}
+
 	g := &generator{
-		target: target,
-		log:    log,
-		tracer: otel.Tracer("loadgen"),
+		target:   target,
+		log:      log,
+		tracer:   tel.TracerProvider.Tracer(scope, trace.WithInstrumentationVersion(version)),
+		requests: requests,
+		duration: duration,
 		client: &http.Client{
 			Timeout: 5 * time.Second,
+			// otelhttp creates the HTTP client span, injects W3C trace
+			// context and records http.client.request.duration.
+			Transport: otelhttp.NewTransport(http.DefaultTransport,
+				otelhttp.WithTracerProvider(tel.TracerProvider),
+				otelhttp.WithMeterProvider(tel.MeterProvider),
+			),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
-		requests: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "loadgen_requests_total",
-			Help: "Synthetic requests sent, by scenario and outcome (ok, unexpected_status, server_error, network_error).",
-		}, []string{"scenario", "outcome"}),
-		duration: f.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "loadgen_request_duration_seconds",
-			Help:    "Client-side latency of synthetic requests, by scenario.",
-			Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
-		}, []string{"scenario"}),
 	}
-
-	go func() {
-		mux := http.NewServeMux()
-		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{EnableOpenMetrics: true}))
-		srv := &http.Server{Addr: env("METRICS_ADDR", ":9100"), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		if err := srv.ListenAndServe(); err != nil {
-			log.Error("metrics server failed", "error", err.Error())
-		}
-	}()
 
 	g.waitReady(ctx)
 	log.Info("load generation started", "target", target, "rps", rps, "chaos_interval", chaosInterval.String())
@@ -163,7 +174,9 @@ func (g *generator) run(ctx context.Context, baseRPS float64) {
 				g.one(ctx)
 			}()
 		default:
-			g.requests.WithLabelValues("shed", "network_error").Inc()
+			// The in-flight limit is reached: the target is too slow to
+			// keep up. Count the arrival instead of silently dropping it.
+			g.count(ctx, "any", "shed")
 		}
 	}
 }
@@ -237,13 +250,10 @@ func randomCode() string {
 // do sends one traced request and classifies the outcome from the client's
 // point of view. It returns the response body for successful requests.
 func (g *generator) do(ctx context.Context, scenario, method, path string, body []byte, want ...int) []byte {
+	// One span per user journey step; the HTTP client span created by the
+	// otelhttp transport becomes its child.
 	ctx, span := g.tracer.Start(ctx, "loadgen "+scenario,
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(
-			attribute.String("http.request.method", method),
-			attribute.String("loadgen.scenario", scenario),
-			attribute.String("peer.service", "snip"),
-		))
+		trace.WithAttributes(keyScenario.String(scenario)))
 	defer span.End()
 
 	req, err := http.NewRequestWithContext(ctx, method, g.target+path, bytes.NewReader(body))
@@ -254,29 +264,27 @@ func (g *generator) do(ctx context.Context, scenario, method, path string, body 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("User-Agent", "snip-loadgen/"+version)
-	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	start := time.Now()
 	resp, err := g.client.Do(req)
-	elapsed := time.Since(start).Seconds()
-	g.duration.WithLabelValues(scenario).Observe(elapsed)
-
 	if err != nil {
+		g.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(keyScenario.String(scenario)))
 		if ctx.Err() != nil {
 			return nil // shutting down
 		}
-		g.requests.WithLabelValues(scenario, "network_error").Inc()
+		g.count(ctx, scenario, "network_error")
 		span.SetStatus(codes.Error, "network error")
-		g.log.ErrorContext(ctx, "synthetic request failed", "scenario", scenario, "error", err.Error())
+		g.log.ErrorContext(ctx, "synthetic request failed", "loadgen.scenario", scenario, "error", err.Error())
 		return nil
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
+	elapsed := time.Since(start).Seconds()
+	g.duration.Record(ctx, elapsed, metric.WithAttributes(keyScenario.String(scenario)))
 
 	for _, w := range want {
 		if resp.StatusCode == w {
-			g.requests.WithLabelValues(scenario, "ok").Inc()
+			g.count(ctx, scenario, "ok")
 			return data
 		}
 	}
@@ -285,9 +293,10 @@ func (g *generator) do(ctx context.Context, scenario, method, path string, body 
 		outcome = "server_error"
 		span.SetStatus(codes.Error, "server error")
 	}
-	g.requests.WithLabelValues(scenario, outcome).Inc()
+	g.count(ctx, scenario, outcome)
 	g.log.WarnContext(ctx, "synthetic request got unexpected status",
-		"scenario", scenario, "status", resp.StatusCode, "want", fmt.Sprint(want), "duration_ms", elapsed*1000)
+		"loadgen.scenario", scenario, "http.response.status_code", resp.StatusCode,
+		"want", fmt.Sprint(want), "duration_ms", elapsed*1000)
 	return nil
 }
 

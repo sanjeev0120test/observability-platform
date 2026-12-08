@@ -2,8 +2,13 @@
 # them deterministically, and are cross-linked so every signal leads to the
 # next one:
 #
-#   metric --exemplar--> trace --tracesToLogs--> logs --derived field--> trace
-#                          \--tracesToMetrics--> RED metrics for that span
+#   metric --exemplar--> trace --tracesToLogs----> logs --derived field--> trace
+#                          |---tracesToMetrics---> RED metrics for that span
+#                          '---tracesToProfiles--> CPU profile of that service
+#
+# The same service is called `job` in Prometheus, `service_name` in Loki and
+# Pyroscope, and `resource.service.name` in Tempo. All four are the
+# OpenTelemetry resource attribute service.name.
 apiVersion: 1
 
 prune: true
@@ -19,9 +24,8 @@ datasources:
     jsonData:
       httpMethod: POST
       prometheusType: Prometheus
-      # Scrapes are every 5s. Declaring 15s makes $__rate_interval one minute,
-      # so rate() tolerates a few missed scrapes (common on a busy laptop)
-      # instead of drawing gaps.
+      # Samples arrive every 15s, scraped or pushed. Declaring it makes
+      # $__rate_interval one minute, so rate() always spans four samples.
       timeInterval: 15s
       manageAlerts: true
       alertmanagerUid: alertmanager
@@ -39,7 +43,7 @@ datasources:
     jsonData:
       maxLines: 1000
       derivedFields:
-        # trace_id is structured metadata on every application log line.
+        # trace_id is structured metadata on every application log record.
         - name: trace_id
           matcherType: label
           matcherRegex: trace_id
@@ -68,7 +72,7 @@ datasources:
         filterByTraceID: false
         filterBySpanID: false
         customQuery: true
-        query: '{service="$${__span.tags["service.name"]}"} | trace_id="$${__span.traceId}"'
+        query: '{service_name="$${__span.tags["service.name"]}"} | trace_id="$${__span.traceId}"'
       tracesToMetrics:
         datasourceUid: prometheus
         spanStartTimeShift: -10m
@@ -83,6 +87,18 @@ datasources:
             query: sum by (span_name) (rate(traces_spanmetrics_calls_total{$$__tags, status_code="STATUS_CODE_ERROR"}[1m]))
           - name: p95 latency
             query: histogram_quantile(0.95, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{$$__tags}[1m])))
+      tracesToProfiles:
+        datasourceUid: pyroscope
+        profileTypeId: process_cpu:cpu:nanoseconds:cpu:nanoseconds
+        customQuery: true
+        query: '{service_name="$${__span.tags["service.name"]}"}'
+
+  - name: Pyroscope
+    uid: pyroscope
+    type: grafana-pyroscope-datasource
+    access: proxy
+    url: http://pyroscope:4040
+    editable: false
 
   - name: Alertmanager
     uid: alertmanager

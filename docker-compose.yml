@@ -2,8 +2,9 @@
 #
 #   docker compose up -d --build
 #
-# Every port is bound to 127.0.0.1 only. Grafana allows anonymous admin access
-# for a zero-friction local demo - never expose this configuration publicly.
+# Every published port is bound to 127.0.0.1 only. Grafana allows anonymous
+# admin access for a zero-friction local demo - never expose this
+# configuration publicly. See "Production hardening" in the README.
 name: observability-platform
 
 x-defaults: &defaults
@@ -15,6 +16,19 @@ x-defaults: &defaults
       max-size: 10m
       max-file: "3"
 
+# Standard OpenTelemetry SDK configuration, shared by every workload. Nothing
+# here is specific to this project: any OTel-instrumented service can join the
+# stack by setting the same variables.
+x-otel: &otel
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=local
+  OTEL_TRACES_SAMPLER: parentbased_traceidratio
+  OTEL_TRACES_SAMPLER_ARG: ${TRACE_SAMPLE_RATIO:-1.0}
+  # Same resolution as the Prometheus scrape interval, so pushed and scraped
+  # series behave identically under rate() and $__rate_interval.
+  OTEL_METRIC_EXPORT_INTERVAL: "15000"
+
 services:
   # ---------------------------------------------------------------- workload
   snip:
@@ -22,14 +36,13 @@ services:
     build:
       context: ./app
       args:
-        VERSION: ${VERSION:-1.0.0}
+        VERSION: ${VERSION:-2.0.0}
         COMMIT: ${COMMIT:-local}
     image: observability-platform/snip:local
     environment:
+      <<: *otel
       PUBLIC_URL: http://localhost:8080
-      DEPLOY_ENV: local
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
-    ports: ["127.0.0.1:8080:8080"]
+    ports: ["127.0.0.1:8080:8080"]   # :6060 (pprof) is deliberately not published
     healthcheck:
       test: ["CMD", "/snip", "-healthcheck"]
       interval: 5s
@@ -44,30 +57,54 @@ services:
     pull_policy: never
     entrypoint: ["/loadgen"]
     environment:
+      <<: *otel
       TARGET_URL: http://snip:8080
       RPS: ${LOADGEN_RPS:-25}
-      DEPLOY_ENV: local
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
       # A short, self-expiring fault every CHAOS_INTERVAL keeps the SLO and
-      # alerting dashboards honest. Set CHAOS_INTERVAL=0 for a quiet system.
+      # alerting dashboards honest. The defaults spend roughly half of the
+      # availability and latency budgets, so no alert fires because of them.
+      # Set CHAOS_INTERVAL=0 for a quiet system.
       CHAOS_INTERVAL: ${CHAOS_INTERVAL:-15m}
       CHAOS_DURATION: ${CHAOS_DURATION:-45s}
-      CHAOS_ERROR_RATE: ${CHAOS_ERROR_RATE:-0.05}
+      CHAOS_ERROR_RATE: ${CHAOS_ERROR_RATE:-0.02}
       CHAOS_LATENCY_MS: ${CHAOS_LATENCY_MS:-300}
     depends_on:
       snip:
         condition: service_healthy
 
+  # ------------------------------------------------------ telemetry pipeline
+  # Alloy is the only collector: OTLP gateway for the workloads, log tailer
+  # for infrastructure containers, profile scraper and host metrics agent.
+  alloy:
+    <<: *defaults
+    image: grafana/alloy:v1.22.0
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./observability/alloy:/etc/alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # container discovery + log tailing
+      - /:/host:ro                                     # host /proc and /sys for host metrics
+      - alloy-data:/var/lib/alloy/data
+    ports: ["127.0.0.1:12345:12345"]
+    depends_on: [prometheus, loki, tempo, pyroscope]
+
   # ----------------------------------------------------------------- metrics
   prometheus:
     <<: *defaults
-    image: prom/prometheus:v3.5.0
+    image: prom/prometheus:v3.16.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
-      - --web.enable-remote-write-receiver   # Tempo span metrics + service graph
+      - --web.enable-otlp-receiver           # application metrics (OTLP)
+      - --web.enable-remote-write-receiver   # Tempo span metrics, host metrics
       - --enable-feature=exemplar-storage    # metric -> trace jumps
+      # Use OTLP start timestamps to insert a zero before a counter's first
+      # sample, so the first event of a new series is not lost to rate().
+      - --enable-feature=created-timestamp-zero-ingestion
       - --web.enable-lifecycle
     volumes:
       - ./observability/prometheus:/etc/prometheus:ro
@@ -85,10 +122,17 @@ services:
       - alertmanager-data:/alertmanager
     ports: ["127.0.0.1:9093:9093"]
 
+  blackbox:
+    <<: *defaults
+    image: prom/blackbox-exporter:v0.30.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    volumes:
+      - ./observability/blackbox:/etc/blackbox:ro
+
   # -------------------------------------------------------------------- logs
   loki:
     <<: *defaults
-    image: grafana/loki:3.5.3
+    image: grafana/loki:3.7.11
     command: ["-config.file=/etc/loki/loki.yml"]
     volumes:
       - ./observability/loki:/etc/loki:ro
@@ -98,7 +142,7 @@ services:
   # ------------------------------------------------------------------ traces
   tempo:
     <<: *defaults
-    image: grafana/tempo:2.8.1
+    image: grafana/tempo:3.1.1
     user: "0"   # named volume is root-owned; fine for a local stack
     command: ["-config.file=/etc/tempo/tempo.yml"]
     volumes:
@@ -106,28 +150,20 @@ services:
       - tempo-data:/var/tempo
     ports: ["127.0.0.1:3200:3200"]
 
-  # ------------------------------------------------------ telemetry pipeline
-  # Alloy is the single collection point: it tails container logs into Loki
-  # and receives OTLP traces for Tempo, so workloads never talk to backends.
-  alloy:
+  # ---------------------------------------------------------------- profiles
+  pyroscope:
     <<: *defaults
-    image: grafana/alloy:v1.10.0
-    command:
-      - run
-      - --server.http.listen-addr=0.0.0.0:12345
-      - --storage.path=/var/lib/alloy/data
-      - /etc/alloy/config.alloy
+    image: grafana/pyroscope:2.5.1
+    user: "0"   # named volume is root-owned; fine for a local stack
+    command: ["-self-profiling.disable-push=true"]
     volumes:
-      - ./observability/alloy:/etc/alloy:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - alloy-data:/var/lib/alloy/data
-    ports: ["127.0.0.1:12345:12345"]
-    depends_on: [loki, tempo]
+      - pyroscope-data:/data
+    ports: ["127.0.0.1:4040:4040"]
 
   # ----------------------------------------------------------- visualisation
   grafana:
     <<: *defaults
-    image: grafana/grafana:12.1.1
+    image: grafana/grafana:13.3.2
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
@@ -138,14 +174,14 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
-      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/snip/00-command-center.json
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/home/sre-home.json
       GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 5s
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
     ports: ["127.0.0.1:3000:3000"]
-    depends_on: [prometheus, loki, tempo]
+    depends_on: [prometheus, loki, tempo, pyroscope]
 
 networks:
   obs: {}
@@ -155,5 +191,6 @@ volumes:
   alertmanager-data: {}
   loki-data: {}
   tempo-data: {}
+  pyroscope-data: {}
   alloy-data: {}
   grafana-data: {}

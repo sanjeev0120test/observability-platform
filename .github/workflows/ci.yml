@@ -1,5 +1,10 @@
 name: ci
 
+# The fast gate: everything that can be proven from files alone, without
+# starting the stack. Five independent jobs run in parallel, so wall-clock
+# time is the slowest job (about a minute), not the sum. The full stack is
+# exercised separately by the e2e workflow.
+
 on:
   pull_request:
   push:
@@ -13,12 +18,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Three independent jobs run in parallel so wall-clock time is the slowest
-# job, not the sum. Nothing here builds a container image: every check runs
-# on files, which is what keeps the pipeline well under a minute.
 jobs:
   app:
-    name: app (vet, test, build)
+    name: app (fmt, vet, test, build)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     defaults:
@@ -30,39 +32,68 @@ jobs:
         with:
           go-version-file: app/go.mod
           cache-dependency-path: app/go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet ./...
+      # Includes the telemetry contract test: metric names, attributes,
+      # cardinality bounds and span names are part of the service's API.
       - run: go test -race -count=1 ./...
       - run: go build ./...
 
-  dashboards:
-    name: dashboards (generated JSON is in sync)
+  generated:
+    name: generated (SLO rules and dashboards are in sync)
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-      # The generator validates the model (ids, grid, datasources) and
-      # --check fails if someone edited JSON by hand or forgot to regenerate.
+      - run: python3 -m compileall -q slo dashboards scripts
+      # --check fails if generated output was edited by hand or not regenerated.
+      # The generators also validate what they emit: panel grid, descriptions,
+      # datasources, and that every dashboard link (including the ones in alert
+      # annotations) points at a dashboard that exists.
+      - run: python3 slo/generate.py --check
       - run: python3 dashboards/generate.py --check
-      - run: python3 -m py_compile dashboards/generate.py dashboards/lib.py scripts/smoke.py
 
-  config:
-    name: config (prometheus rules, alertmanager, compose)
+  rules:
+    name: rules (promtool check, unit tests, alertmanager)
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-      - name: docker compose config
-        run: docker compose config --quiet
-      - name: promtool + amtool
+      - name: promtool and amtool, at the versions the stack runs
         run: |
-          # Same image versions as docker-compose.yml, checked in parallel.
           prom=$(grep -oE 'prom/prometheus:[^ ]+' docker-compose.yml)
           am=$(grep -oE 'prom/alertmanager:[^ ]+' docker-compose.yml)
-          docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" \
-            --entrypoint promtool "$prom" check config /etc/prometheus/prometheus.yml &
-          p1=$!
           docker run --rm -v "$PWD/observability/alertmanager:/etc/alertmanager:ro" \
             --entrypoint amtool "$am" check-config /etc/alertmanager/alertmanager.yml &
-          p2=$!
-          wait $p1
-          wait $p2
+          amtool=$!
+          docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" \
+            --entrypoint sh "$prom" -ec '
+              promtool check config /etc/prometheus/prometheus.yml
+              promtool check rules /etc/prometheus/rules/*.yml
+              promtool test rules /etc/prometheus/tests/rules_test.yml'
+          wait $amtool
+
+  collector:
+    name: collector (alloy config)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: alloy validate
+        run: |
+          alloy=$(grep -oE 'grafana/alloy:[^ ]+' docker-compose.yml)
+          docker run --rm -v "$PWD/observability/alloy:/etc/alloy:ro" "$alloy" validate /etc/alloy/config.alloy
+
+  stack:
+    name: stack (compose, loki config)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config --quiet
+      - name: loki -verify-config
+        run: |
+          loki=$(grep -oE 'grafana/loki:[^ ]+' docker-compose.yml)
+          docker run --rm -v "$PWD/observability/loki:/etc/loki:ro" "$loki" \
+            -config.file=/etc/loki/loki.yml -verify-config

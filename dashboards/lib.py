@@ -3,10 +3,11 @@
 Why generate instead of hand-editing JSON?
 
 * Consistency - every panel gets the same units, legends, thresholds, colours
-  and tooltips, so the suite reads as one product instead of seven.
+  and tooltips, so the suite reads as one product instead of thirty.
 * Reviewability - a new panel is a three-line diff, not three hundred.
 * Safety - the generator validates what Grafana would silently accept
-  (duplicate ids, panels wider than the grid, targets without a datasource).
+  (duplicate ids, panels wider than the grid, panels without a description,
+  targets without a datasource).
 
 Layout is a simple flow: panels are placed left to right on the 24-column
 grid and wrap automatically; `row()` starts a new titled section.
@@ -16,20 +17,27 @@ from __future__ import annotations
 PROM = {"type": "prometheus", "uid": "prometheus"}
 LOKI = {"type": "loki", "uid": "loki"}
 TEMPO = {"type": "tempo", "uid": "tempo"}
+PYRO = {"type": "grafana-pyroscope-datasource", "uid": "pyroscope"}
 
 # Semantic colours, used identically on every dashboard.
 GREEN, YELLOW, ORANGE, RED = "green", "yellow", "orange", "red"
 BLUE, PURPLE, GREY = "blue", "purple", "#8e8e8e"
 
+# Shorthand used in queries throughout the suite.
+#   <H>    the HTTP server duration histogram (OpenTelemetry semantic conventions)
+#   <APP>  the service under observation
+#   <R>    the service, filtered by the Route variable
+#   <ri>   Grafana's rate interval
 _TOKENS = {
+    "<H>": "http_server_request_duration_seconds",
     "<APP>": 'job="snip"',
-    "<R>": 'job="snip", route=~"$route"',
+    "<R>": 'job="snip", http_route=~"$route"',
     "<ri>": "$__rate_interval",
 }
 
 
 def expand(expr: str) -> str:
-    """Expand the shorthand tokens used in queries throughout the suite."""
+    """Expand the shorthand tokens and collapse whitespace."""
     for token, value in _TOKENS.items():
         expr = expr.replace(token, value)
     return " ".join(expr.split())
@@ -77,6 +85,23 @@ def traceql(query, limit=20):
     }
 
 
+CPU_PROFILE = "process_cpu:cpu:nanoseconds:cpu:nanoseconds"
+ALLOC_PROFILE = "memory:alloc_space:bytes:space:bytes"
+INUSE_PROFILE = "memory:inuse_space:bytes:space:bytes"
+GOROUTINE_PROFILE = "goroutine:goroutine:count:goroutine:count"
+
+
+def pyro(selector, profile=CPU_PROFILE, kind="profile", group_by=()):
+    """kind: "profile" for a flame graph, "metrics" for a time series."""
+    return {
+        "datasource": PYRO,
+        "labelSelector": selector,
+        "profileTypeId": profile,
+        "queryType": kind,
+        "groupBy": list(group_by),
+    }
+
+
 # ------------------------------------------------------------ field helpers
 
 def thresholds(*steps):
@@ -115,8 +140,11 @@ def value_map(mapping):
 
 
 STATUS_COLORS = [color("2xx", GREEN), color("3xx", BLUE), color("4xx", YELLOW), color("5xx", RED)]
-LEVEL_COLORS = [color("error", RED), color("warn", YELLOW), color("info", GREEN),
-                color("debug", BLUE), color("unknown", GREY)]
+CODE_COLORS = [color("2..", GREEN, True), color("3..", BLUE, True), color("4..", YELLOW, True),
+               color("5..", RED, True)]
+LEVEL_COLORS = [color("error", RED), color("critical", RED), color("fatal", RED), color("warn", YELLOW),
+                color("info", GREEN), color("debug", BLUE), color("trace", BLUE), color("unknown", GREY)]
+UP_DOWN = value_map({"1": ("up", GREEN), "0": ("down", RED)})
 
 
 # ------------------------------------------------------------------- panels
@@ -142,18 +170,18 @@ def _defaults(unit, thr=None, decimals=None, min_=None, max_=None, mappings=(), 
 
 def timeseries(title, targets, unit="short", desc="", stack=False, bars=False, fill=12, min_=0, max_=None,
                decimals=None, legend="table", calcs=("mean", "max", "lastNotNull"), thr=None,
-               thr_style="off", overrides=(), log=False, palette=True, soft_max=None):
+               thr_style="off", overrides=(), log=False, palette=True, soft_max=None, points=False):
     """soft_max keeps the axis sensible when every value is zero (Grafana
     would otherwise fall back to a 0-100 range, i.e. 10000% for ratios)."""
     extra = {"axisSoftMax": soft_max} if soft_max is not None else {}
     defaults = _defaults(
         unit, thr, decimals, min_, max_,
-        drawStyle="bars" if bars else "line",
+        drawStyle="points" if points else ("bars" if bars else "line"),
         lineInterpolation="linear",
         lineWidth=1,
         fillOpacity=80 if bars else (40 if stack else fill),
         gradientMode="none" if (bars or stack) else "opacity",
-        showPoints="never",
+        showPoints="always" if points else "never",
         pointSize=4,
         spanNulls=False,
         stacking={"mode": "normal" if stack else "none", "group": "A"},
@@ -179,10 +207,14 @@ def timeseries(title, targets, unit="short", desc="", stack=False, bars=False, f
 
 
 def stat(title, targets, unit="short", desc="", thr=None, colour="value", graph="area", decimals=None,
-         mappings=(), calc="lastNotNull", text="auto", no_value=None, min_=None, max_=None):
+         mappings=(), calc="lastNotNull", text="auto", no_value=None, min_=None, max_=None, link=None):
+    """link: (title, url) makes the whole panel a drill-down."""
+    defaults = _defaults(unit, thr, decimals, min_, max_, mappings, no_value)
+    if link:
+        defaults["links"] = [{"title": link[0], "url": link[1], "targetBlank": False}]
     return _panel(
         "stat", title, targets, desc,
-        fieldConfig={"defaults": _defaults(unit, thr, decimals, min_, max_, mappings, no_value), "overrides": []},
+        fieldConfig={"defaults": defaults, "overrides": []},
         options={
             "reduceOptions": {"calcs": [calc], "fields": "", "values": False},
             "colorMode": colour,
@@ -208,11 +240,11 @@ def gauge(title, targets, unit="percentunit", desc="", thr=None, min_=0, max_=1,
 
 
 def bargauge(title, targets, unit="short", desc="", thr=None, decimals=None, colour_mode="continuous-BlPu",
-             overrides=(), no_value=None, rows=False):
+             overrides=(), no_value=None, rows=False, max_=None):
     """rows=True draws one bar per result row. Use it for instant queries that
     return a single table frame (Loki topk), which would otherwise be reduced
     to one bar."""
-    defaults = _defaults(unit, thr, decimals, min_=0, no_value=no_value)
+    defaults = _defaults(unit, thr, decimals, min_=0, max_=max_, no_value=no_value)
     defaults["color"] = {"mode": colour_mode}
     reduce = {"calcs": ["lastNotNull"], "fields": "", "values": rows}
     if rows:
@@ -230,6 +262,23 @@ def bargauge(title, targets, unit="short", desc="", thr=None, decimals=None, col
             "minVizHeight": 14,
             "maxVizHeight": 28,
             "sizing": "auto",
+        },
+    )
+
+
+def piechart(title, targets, unit="short", desc="", overrides=(), decimals=None):
+    defaults = _defaults(unit, decimals=decimals)
+    defaults["color"] = {"mode": "palette-classic"}
+    return _panel(
+        "piechart", title, targets, desc,
+        fieldConfig={"defaults": defaults, "overrides": list(overrides)},
+        options={
+            "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+            "pieType": "donut",
+            "displayLabels": ["percent"],
+            "legend": {"showLegend": True, "displayMode": "table", "placement": "right",
+                       "values": ["value", "percent"]},
+            "tooltip": {"mode": "single", "sort": "none"},
         },
     )
 
@@ -256,8 +305,11 @@ def heatmap(title, targets, desc="", unit="s"):
     )
 
 
-def table(title, targets, columns, desc="", hide=("Time",), sort=None, merge=True):
-    """columns: [(field, display name, {unit, decimals, cell, thr, width, mappings, min, max})]"""
+def table(title, targets, columns, desc="", hide=("Time",), sort=None, merge=True, sort_desc=True):
+    """columns: [(field, display name, {unit, decimals, cell, thr, width, mappings, min, max, link})]
+
+    link is (title, url); the url may reference ${__data.fields.<name>}.
+    """
     overrides, order = [], {}
     for i, (field, name, opts) in enumerate(columns):
         order[field] = i
@@ -269,6 +321,9 @@ def table(title, targets, columns, desc="", hide=("Time",), sort=None, merge=Tru
             props.append({"id": "thresholds", "value": opts["thr"]})
         if "width" in opts:
             props.append({"id": "custom.width", "value": opts["width"]})
+        if "link" in opts:
+            props.append({"id": "links", "value": [{"title": opts["link"][0], "url": opts["link"][1],
+                                                    "targetBlank": False}]})
         cell = opts.get("cell")
         if cell == "gauge":
             props.append({"id": "custom.cellOptions",
@@ -287,7 +342,7 @@ def table(title, targets, columns, desc="", hide=("Time",), sort=None, merge=Tru
     })
     options = {"showHeader": True, "cellHeight": "sm", "footer": {"show": False}}
     if sort:
-        options["sortBy"] = [{"displayName": sort, "desc": True}]
+        options["sortBy"] = [{"displayName": sort, "desc": sort_desc}]
     return _panel(
         "table", title, targets, desc,
         fieldConfig={"defaults": {"custom": {"align": "auto", "filterable": False,
@@ -327,9 +382,14 @@ def logs(title, expr, desc="", max_lines=300):
 
 
 def state_timeline(title, targets, mappings, desc="", show_value="never"):
+    # The panel colours numeric states from thresholds and only takes the
+    # label from the value mapping, so the mapping's colours are restated as
+    # threshold steps.
+    states = sorted((float(k), v["color"]) for k, v in mappings[0]["options"].items())
+    steps = thresholds((None, states[0][1]), *states[1:]) if states else thresholds((None, GREY))
     return _panel(
         "state-timeline", title, targets, desc,
-        fieldConfig={"defaults": {"mappings": mappings, "thresholds": thresholds((None, GREY)),
+        fieldConfig={"defaults": {"mappings": mappings, "thresholds": steps,
                                   "color": {"mode": "thresholds"},
                                   "custom": {"fillOpacity": 85, "lineWidth": 0, "spanNulls": False}},
                      "overrides": []},
@@ -342,6 +402,10 @@ def state_timeline(title, targets, mappings, desc="", show_value="never"):
 def nodegraph(title, desc=""):
     return _panel("nodeGraph", title, [{"datasource": TEMPO, "queryType": "serviceMap", "limit": 20,
                                          "tableType": "traces", "filters": []}], desc, options={})
+
+
+def flamegraph(title, selector, profile=CPU_PROFILE, desc=""):
+    return _panel("flamegraph", title, [pyro(selector, profile)], desc, options={})
 
 
 def text(content, title=""):
@@ -367,6 +431,25 @@ def query_var(name, label, query, datasource=PROM, multi=True, default=None, all
     return v
 
 
+def custom_var(name, label, values, default=None, multi=False, all_value=".+"):
+    """A fixed list of choices. With multi=True it defaults to All."""
+    if multi:
+        return {
+            "name": name, "label": label, "type": "custom", "query": ",".join(values),
+            "multi": True, "includeAll": True, "allValue": all_value,
+            "current": {"selected": True, "text": ["All"], "value": ["$__all"]},
+            "options": [{"selected": True, "text": "All", "value": "$__all"}]
+                       + [{"selected": False, "text": v, "value": v} for v in values],
+        }
+    default = default or values[0]
+    return {
+        "name": name, "label": label, "type": "custom", "query": ",".join(values),
+        "multi": False, "includeAll": False,
+        "current": {"selected": True, "text": default, "value": default},
+        "options": [{"selected": v == default, "text": v, "value": v} for v in values],
+    }
+
+
 def textbox_var(name, label):
     return {"name": name, "label": label, "type": "textbox", "query": "",
             "current": {"selected": False, "text": "", "value": ""},
@@ -376,9 +459,11 @@ def textbox_var(name, label):
 # --------------------------------------------------------------- dashboards
 
 SUITE_TAG = "sre-suite"
+AREAS = {"home": "Home", "service": "Service", "reliability": "Reliability", "platform": "Platform"}
 
 # Context that should be visible on every time series in the suite: was a
-# chaos experiment running, was someone paged, did the process restart?
+# chaos experiment running, was someone paged, did the service restart or
+# change version?
 ANNOTATIONS = [
     {"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": True, "hide": True,
      "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"},
@@ -389,18 +474,29 @@ ANNOTATIONS = [
      "expr": 'ALERTS{alertstate="firing", severity="page"}', "step": "15s",
      "titleFormat": "{{alertname}}", "textFormat": "{{service}} {{slo}}", "tagKeys": "severity,slo"},
     {"datasource": PROM, "enable": True, "name": "Restarts", "iconColor": BLUE,
-     "expr": 'time() - process_start_time_seconds{job="snip"} < 30', "step": "15s",
-     "titleFormat": "snip (re)started", "textFormat": "{{instance}}"},
+     "expr": 'process_uptime_seconds{job="snip"} < 45', "step": "15s",
+     "titleFormat": "snip (re)started", "textFormat": "version {{service_version}} on {{instance}}"},
 ]
 
-NAV = [{"type": "dashboards", "tags": [SUITE_TAG], "asDropdown": False, "title": "SRE suite",
-        "icon": "external link", "includeVars": False, "keepTime": True, "targetBlank": False}]
+
+def _nav():
+    links = [{"type": "link", "title": "SRE Home", "url": "/d/sre-home", "icon": "home",
+              "keepTime": True, "targetBlank": False}]
+    for tag, title in AREAS.items():
+        if tag == "home":
+            continue
+        links.append({"type": "dashboards", "tags": [tag], "asDropdown": True, "title": title,
+                      "icon": "external link", "includeVars": False, "keepTime": True, "targetBlank": False})
+    return links
 
 
 class Dashboard:
-    def __init__(self, uid, title, path, description, tags=(), variables=(), time_from="now-30m", refresh="10s"):
+    def __init__(self, uid, title, path, description, area, tags=(), variables=(), time_from="now-30m",
+                 refresh="10s"):
+        assert area in AREAS, f"{uid}: unknown area {area!r}"
         self.uid, self.title, self.path, self.description = uid, title, path, description
-        self.tags = [SUITE_TAG, *tags]
+        self.area = area
+        self.tags = [SUITE_TAG, area, *tags]
         self.variables = list(variables)
         self.time_from, self.refresh = time_from, refresh
         self.panels = []
@@ -447,7 +543,7 @@ class Dashboard:
             "liveNow": False,
             "weekStart": "",
             "annotations": {"list": ANNOTATIONS},
-            "links": NAV,
+            "links": _nav(),
             "templating": {"list": self.variables},
             "panels": self.panels,
         }
@@ -455,12 +551,14 @@ class Dashboard:
     def _validate(self):
         ids = [p["id"] for p in self.panels]
         assert len(ids) == len(set(ids)), f"{self.uid}: duplicate panel ids"
+        assert self.description, f"{self.uid}: dashboard has no description"
         for p in self.panels:
             g = p["gridPos"]
             assert g["x"] + g["w"] <= 24, f"{self.uid}: panel {p['title']!r} overflows the grid"
             if p["type"] in ("row", "text"):
                 continue
             assert p["title"], f"{self.uid}: panel {p['id']} has no title"
+            assert p["description"], f"{self.uid}: panel {p['title']!r} has no description"
             assert p["targets"], f"{self.uid}: panel {p['title']!r} has no targets"
             for t in p["targets"]:
                 assert t.get("datasource", {}).get("uid"), f"{self.uid}: {p['title']!r} target lacks a datasource"

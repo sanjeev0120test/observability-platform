@@ -1,23 +1,39 @@
-# Routing mirrors the severity contract in the alert rules:
-#   page   -> wake someone up     (wire `pager` to PagerDuty / Opsgenie)
-#   ticket -> next working day    (wire `tickets` to Jira / Slack)
-#   info   -> never notifies; visible in Grafana only
+# Routing mirrors the label contract in the alert rules:
+#
+#   severity=page   -> wake someone up     (wire to PagerDuty / Opsgenie)
+#   severity=ticket -> next working day    (wire to Jira / Slack)
+#   severity=info   -> never notifies; visible in Grafana only
+#   severity=none   -> the Watchdog heartbeat (wire to a dead man's switch)
+#
+#   tier=app      -> the service team
+#   tier=platform -> the observability platform team
 #
 # Receivers are intentionally empty so the stack runs offline. Add
 # pagerduty_configs / slack_configs / webhook_configs to make them real.
 route:
-  receiver: tickets
+  receiver: app-tickets
   group_by: [alertname, service, slo]
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 12h
   routes:
-    - matchers: ['severity="page"']
-      receiver: pager
-      group_wait: 10s
-      repeat_interval: 1h
+    - matchers: ['alertname="Watchdog"']
+      receiver: watchdog
+      group_wait: 0s
+      repeat_interval: 5m
     - matchers: ['severity="info"']
       receiver: blackhole
+    - matchers: ['tier="platform"']
+      receiver: platform-tickets
+      routes:
+        - matchers: ['severity="page"']
+          receiver: platform-pager
+          group_wait: 10s
+          repeat_interval: 1h
+    - matchers: ['severity="page"']
+      receiver: app-pager
+      group_wait: 10s
+      repeat_interval: 1h
 
 inhibit_rules:
   # A paging burn alert makes the slow-burn ticket for the same SLO redundant.
@@ -29,7 +45,15 @@ inhibit_rules:
     target_matchers: ['service="snip"', 'alertname!="SnipDown"']
     equal: [service]
 
+  # A stepping host clock explains missed rule evaluations and rejected
+  # out-of-order samples; one ticket naming the cause is enough.
+  - source_matchers: ['alertname="HostClockUnstable"']
+    target_matchers: ['alertname=~"PrometheusRuleGroupMissedEvaluations|CollectorExportFailing"']
+
 receivers:
-  - name: pager
-  - name: tickets
+  - name: app-pager
+  - name: app-tickets
+  - name: platform-pager
+  - name: platform-tickets
+  - name: watchdog
   - name: blackhole

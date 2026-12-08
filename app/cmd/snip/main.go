@@ -1,5 +1,6 @@
 // snip is a tiny URL shortener. It exists to be observed: every request
-// produces a metric (with a trace exemplar), a trace and a correlated log.
+// produces a span, a metric measurement (with a trace exemplar) and a
+// correlated log record, all exported over OTLP by the OpenTelemetry SDK.
 package main
 
 import (
@@ -8,11 +9,14 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/sanjeev0120test/observability-platform/app/internal/telemetry"
 )
@@ -29,10 +33,8 @@ func main() {
 
 	cfg := Config{
 		Addr:             env("ADDR", ":8080"),
+		AdminAddr:        env("ADMIN_ADDR", ":6060"),
 		PublicURL:        env("PUBLIC_URL", "http://localhost:8080"),
-		LogLevel:         env("LOG_LEVEL", "info"),
-		Env:              env("DEPLOY_ENV", "local"),
-		SampleRatio:      envFloat("TRACE_SAMPLE_RATIO", 1),
 		StoreLatency:     envDuration("STORE_LATENCY", 4*time.Millisecond),
 		StoreFailureRate: envFloat("STORE_FAILURE_RATE", 0.0002),
 		CacheTTL:         envDuration("CACHE_TTL", 20*time.Second),
@@ -42,17 +44,21 @@ func main() {
 		os.Exit(probe(cfg.Addr))
 	}
 
-	log := telemetry.NewLogger(os.Stdout, cfg.LogLevel, "snip", version)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	shutdownTracing, err := telemetry.SetupTracing(ctx, "snip", version, cfg.Env, cfg.SampleRatio)
+	tel, err := telemetry.Setup(ctx, "snip", version, attribute.String("vcs.ref.head.revision", commit))
 	if err != nil {
-		log.Error("tracing setup failed", "error", err.Error())
+		fmt.Fprintln(os.Stderr, "telemetry setup failed:", err)
 		os.Exit(1)
 	}
+	log := tel.Logger
 
-	app := NewApp(cfg, log)
+	app, err := NewApp(cfg, log, tel.TracerProvider, tel.MeterProvider)
+	if err != nil {
+		log.Error("startup failed", "error", err.Error())
+		os.Exit(1)
+	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           app.Routes(),
@@ -61,10 +67,19 @@ func main() {
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	// pprof is served on a separate listener that is never published outside
+	// the container network. The collector scrapes it for continuous
+	// profiling, so the user-facing port exposes no debug surface.
+	admin := &http.Server{Addr: cfg.AdminAddr, Handler: pprofMux(), ReadHeaderTimeout: 5 * time.Second}
 
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("server started", "addr", cfg.Addr, "commit", commit, "env", cfg.Env,
+	go func() {
+		if err := admin.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Warn("admin server stopped", "error", err.Error())
+		}
+	}()
+	log.Info("server started", "addr", cfg.Addr, "admin_addr", cfg.AdminAddr, "commit", commit,
 		"store_latency", cfg.StoreLatency.String(), "cache_ttl", cfg.CacheTTL.String())
 
 	select {
@@ -76,7 +91,7 @@ func main() {
 	case <-ctx.Done():
 	}
 
-	// Graceful shutdown: fail readiness first, then drain, then flush spans.
+	// Graceful shutdown: fail readiness first, then drain, then flush telemetry.
 	log.Info("shutdown started")
 	app.ready.Store(false)
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -84,10 +99,21 @@ func main() {
 	if err := srv.Shutdown(sctx); err != nil {
 		log.Error("graceful shutdown failed", "error", err.Error())
 	}
-	if err := shutdownTracing(sctx); err != nil {
-		log.Warn("trace flush failed", "error", err.Error())
-	}
+	_ = admin.Shutdown(sctx)
 	log.Info("shutdown complete")
+	if err := tel.Shutdown(sctx); err != nil {
+		fmt.Fprintln(os.Stderr, "telemetry flush failed:", err)
+	}
+}
+
+func pprofMux() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
 }
 
 // probe implements the container healthcheck without needing a shell or
