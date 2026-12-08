@@ -66,6 +66,10 @@ EMPTY_WHEN_HEALTHY = (
     "Top warning", "Failures by", "Disallowed", "log records by level", "Datasource query latency",
 )
 
+# Queries that select only failures return nothing until something fails.
+FAILURE_SELECTORS = ('"5.."', 'detected_level="error"', "status=error", "status = error", "STATUS_CODE_ERROR",
+                     '_result="error"', "server_error", "network_error")
+
 failures: list[str] = []
 
 
@@ -112,6 +116,14 @@ def prom_value(expr: str) -> float | None:
     return float(result[0]["value"][1]) if result else None
 
 
+def snip_cpu_ticks() -> int:
+    """CPU time (ns) Pyroscope holds for the service over the last 15 minutes."""
+    data = get(f"{PYRO}/pyroscope/render", {
+        "query": 'process_cpu:cpu:nanoseconds:cpu:nanoseconds{service_name="snip"}',
+        "from": "now-15m", "until": "now", "format": "json"})
+    return data.get("flamebearer", {}).get("numTicks", 0)
+
+
 def wait_until_ready(seconds: int) -> None:
     """Block until every component answers and telemetry is flowing."""
     deadline = time.time() + seconds
@@ -126,14 +138,17 @@ def wait_until_ready(seconds: int) -> None:
         if pending:
             time.sleep(2)
     # Readiness is not the same as having data: wait for the first scrape of
-    # every target, the first OTLP metrics, the first rule evaluations and
-    # the first alert to travel from Prometheus to Alertmanager.
+    # every target, the first OTLP metrics, the first rule evaluations, the
+    # first service-graph edge, the first profile and the first alert to
+    # travel from Prometheus to Alertmanager.
     probes = {
         "first scrape of every target": lambda: all(
             t["health"] != "unknown" for t in get(f"{PROM}/api/v1/targets")["data"]["activeTargets"] or [{"health": "unknown"}]),
         "application metrics over OTLP": 'count(http_server_request_duration_seconds_count{job="snip"})',
         "SLO recording rules": "count(slo:burn_rate:ratio_rate5m)",
         "span metrics": "count(traces_spanmetrics_calls_total)",
+        "service graph": 'count(traces_service_graph_request_total{client="loadgen", server="snip"})',
+        "CPU profile of the service": lambda: snip_cpu_ticks() > 0,
         "black-box probes": 'count(probe_success{job="probe"} == 1) >= 9',
         "Watchdog delivered to Alertmanager": lambda: any(
             a["labels"]["alertname"] == "Watchdog" for a in get(f"{AM}/api/v2/alerts")),
@@ -234,8 +249,10 @@ def dashboards(strict: bool):
                 label = f"{model['title']} / {panel['title']} [{target['refId']}]"
                 try:
                     if run_target(target) == 0:
-                        healthy = any(word in panel["title"] or word in target.get("legendFormat", "")
-                                      for word in EMPTY_WHEN_HEALTHY)
+                        query = target.get("expr") or target.get("query") or ""
+                        healthy = (any(word in panel["title"] or word in target.get("legendFormat", "")
+                                       for word in EMPTY_WHEN_HEALTHY)
+                                   or any(selector in query for selector in FAILURE_SELECTORS))
                         (expected_empty if healthy else unexpected_empty).append(label)
                 except urllib.error.HTTPError as e:
                     bad += 1
@@ -328,10 +345,7 @@ def correlation():
         check("service graph is derived from traces", "loadgen->snip" in edges, ", ".join(edges))
 
     def profiles():
-        data = get(f"{PYRO}/pyroscope/render", {
-            "query": 'process_cpu:cpu:nanoseconds:cpu:nanoseconds{service_name="snip"}',
-            "from": "now-15m", "until": "now", "format": "json"})
-        ticks = data.get("flamebearer", {}).get("numTicks", 0)
+        ticks = snip_cpu_ticks()
         check("the service has CPU profiles in Pyroscope", ticks > 0, f"{ticks / 1e9:.2f} CPU-seconds sampled")
 
     attempt("log to trace", log_to_trace)
