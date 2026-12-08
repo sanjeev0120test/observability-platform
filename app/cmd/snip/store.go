@@ -13,6 +13,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -32,8 +33,8 @@ type Link struct {
 
 // Store is an in-memory link store that behaves like a remote datastore: every
 // operation has a latency distribution with a long tail, can fail, and is
-// traced as a client span. That gives the service a real dependency to
-// observe (and to break with chaos experiments) without needing a database.
+// traced as a database client span. That gives the service a real dependency
+// to observe (and to break with chaos experiments) without needing a database.
 type Store struct {
 	mu    sync.RWMutex
 	links map[string]*Link
@@ -47,6 +48,8 @@ type Store struct {
 	tracer trace.Tracer
 }
 
+const storeSystem = "memory"
+
 func NewStore(maxLinks int, baseLatency time.Duration, failureRate float64, chaos *Chaos, m *metrics, tracer trace.Tracer) *Store {
 	return &Store{
 		links:       make(map[string]*Link),
@@ -57,6 +60,13 @@ func NewStore(maxLinks int, baseLatency time.Duration, failureRate float64, chao
 		m:           m,
 		tracer:      tracer,
 	}
+}
+
+// Len returns the number of stored links.
+func (s *Store) Len() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.links)
 }
 
 // Put stores a URL and returns its link. It is idempotent: the same URL
@@ -79,7 +89,6 @@ func (s *Store) Put(ctx context.Context, url string) (link Link, created bool, e
 			}
 			l := &Link{Code: code, URL: url, CreatedAt: time.Now().UTC()}
 			s.links[code] = l
-			s.m.linksStored.Set(float64(len(s.links)))
 			link, created = *l, true
 			return nil
 		}
@@ -112,12 +121,17 @@ func (s *Store) Hit(code string) {
 	s.mu.Unlock()
 }
 
+// op wraps a store call in a database client span and records
+// db.client.operation.duration, following the OpenTelemetry database
+// conventions. peer.service lets Tempo draw the store as a node on the
+// service map even though it emits no spans of its own.
 func (s *Store) op(ctx context.Context, name string, fn func() error) error {
-	ctx, span := s.tracer.Start(ctx, "store."+name,
+	ctx, span := s.tracer.Start(ctx, name+" links",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("db.system", "memory"),
-			attribute.String("db.operation", name),
+			keyDBSystem.String(storeSystem),
+			keyDBOperation.String(name),
+			attribute.String("db.collection.name", "links"),
 			attribute.String("peer.service", "snip-store"),
 		))
 	defer span.End()
@@ -127,18 +141,39 @@ func (s *Store) op(ctx context.Context, name string, fn func() error) error {
 	if err == nil {
 		err = fn()
 	}
-	result := "ok"
+
+	attrs := []attribute.KeyValue{keyDBSystem.String(storeSystem), keyDBOperation.String(name)}
 	switch {
 	case err == nil:
+		attrs = append(attrs, keyStoreResult.String("ok"))
 	case errors.Is(err, ErrNotFound):
-		result = "not_found"
+		// A miss is a successful lookup with an empty result, not a failure.
+		attrs = append(attrs, keyStoreResult.String("not_found"))
 	default:
-		result = "error"
+		kind := errorType(err)
+		attrs = append(attrs, keyStoreResult.String("error"), keyErrorType.String(kind))
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
+		span.SetAttributes(keyErrorType.String(kind))
 	}
-	s.m.storeDuration.WithLabelValues(name, result).Observe(time.Since(start).Seconds())
+	s.m.storeDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
 	return err
+}
+
+// errorType maps an error to a bounded error.type value.
+func errorType(err error) string {
+	switch {
+	case errors.Is(err, ErrUnavailable):
+		return "unavailable"
+	case errors.Is(err, ErrFull):
+		return "full"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "_OTHER"
+	}
 }
 
 // simulate applies the latency and failure profile of a remote dependency,
@@ -192,7 +227,7 @@ func shortCode(url string, salt int) string {
 type cache struct {
 	mu    sync.Mutex
 	ttl   time.Duration
-	max   int
+	limit int
 	items map[string]cacheItem
 	m     *metrics
 }
@@ -202,23 +237,36 @@ type cacheItem struct {
 	expires time.Time
 }
 
-func newCache(ttl time.Duration, max int, m *metrics) *cache {
-	return &cache{ttl: ttl, max: max, items: make(map[string]cacheItem), m: m}
+var (
+	cacheHit  = metric.WithAttributes(keyCacheResult.String("hit"))
+	cacheMiss = metric.WithAttributes(keyCacheResult.String("miss"))
+)
+
+func newCache(ttl time.Duration, limit int, m *metrics) *cache {
+	return &cache{ttl: ttl, limit: limit, items: make(map[string]cacheItem), m: m}
 }
 
-func (c *cache) get(code string) (string, bool) {
+// Len returns the number of cached entries.
+func (c *cache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return len(c.items)
+}
+
+func (c *cache) get(ctx context.Context, code string) (string, bool) {
+	c.mu.Lock()
 	it, ok := c.items[code]
-	if ok && time.Now().Before(it.expires) {
-		c.m.cacheRequests.WithLabelValues("hit").Inc()
+	fresh := ok && time.Now().Before(it.expires)
+	if ok && !fresh {
+		delete(c.items, code)
+	}
+	c.mu.Unlock()
+
+	if fresh {
+		c.m.cacheRequests.Add(ctx, 1, cacheHit)
 		return it.url, true
 	}
-	if ok {
-		delete(c.items, code)
-		c.m.cacheEntries.Set(float64(len(c.items)))
-	}
-	c.m.cacheRequests.WithLabelValues("miss").Inc()
+	c.m.cacheRequests.Add(ctx, 1, cacheMiss)
 	return "", false
 }
 
@@ -228,12 +276,11 @@ func (c *cache) set(code, url string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) >= c.max {
+	if len(c.items) >= c.limit {
 		for k := range c.items { // evict an arbitrary entry
 			delete(c.items, k)
 			break
 		}
 	}
 	c.items[code] = cacheItem{url: url, expires: time.Now().Add(c.ttl)}
-	c.m.cacheEntries.Set(float64(len(c.items)))
 }

@@ -1,91 +1,65 @@
 # Alerting philosophy
 #
-#   * Page on symptoms that threaten an SLO, never on causes.
-#   * Use multi-window, multi-burn-rate alerts (Google SRE Workbook, ch. 5):
-#     the long window proves the burn is significant, the short window proves
-#     it is still happening, so alerts fire fast and reset fast.
+#   * Page on symptoms that threaten an SLO, never on causes. The paging
+#     alerts for SLOs are generated (rules/slo.rules.yml); this file holds
+#     the symptoms an SLO ratio cannot see, and cause-based context.
 #   * severity=page   -> a human must act now
 #     severity=ticket -> fix during working hours
 #     severity=info   -> context only, never notifies
+#     severity=none   -> machinery (the watchdog heartbeat)
+#   * tier=app | platform decides which team is notified.
 #   * Every alert links to a runbook and to the dashboard that explains it.
 groups:
-  - name: snip-slo-burn
-    rules:
-      # 2% of a 30-day budget gone in 1 hour.
-      - alert: SLOErrorBudgetFastBurn
-        expr: |
-          slo:burn_rate:ratio_rate1h > 14.4
-          and on (service, slo) slo:burn_rate:ratio_rate5m > 14.4
-        for: 1m
-        labels: {severity: page, burn: fast}
-        annotations:
-          summary: "{{ $labels.service }} {{ $labels.slo }} SLO is burning error budget {{ $value | humanize }}x too fast"
-          description: "Burn rate over 1h and 5m are both above 14.4: at this rate the entire 30-day error budget is gone in about 2 days."
-          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
-          dashboard_url: http://localhost:3000/d/snip-slo
-      # 5% of a 30-day budget gone in 6 hours.
-      - alert: SLOErrorBudgetBurn
-        expr: |
-          slo:burn_rate:ratio_rate6h > 6
-          and on (service, slo) slo:burn_rate:ratio_rate30m > 6
-        for: 2m
-        labels: {severity: page, burn: medium}
-        annotations:
-          summary: "{{ $labels.service }} {{ $labels.slo }} SLO is burning error budget {{ $value | humanize }}x too fast"
-          description: "Burn rate over 6h and 30m are both above 6: the 30-day budget would be exhausted in under 5 days."
-          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
-          dashboard_url: http://localhost:3000/d/snip-slo
-      # 10% of a 30-day budget gone in 3 days.
-      - alert: SLOErrorBudgetSlowBurn
-        expr: |
-          (slo:burn_rate:ratio_rate1d > 3 and on (service, slo) slo:burn_rate:ratio_rate2h > 3)
-          or
-          (slo:burn_rate:ratio_rate3d > 1 and on (service, slo) slo:burn_rate:ratio_rate6h > 1)
-        for: 15m
-        labels: {severity: ticket, burn: slow}
-        annotations:
-          summary: "{{ $labels.service }} {{ $labels.slo }} SLO is slowly burning error budget ({{ $value | humanize }}x)"
-          description: "Sustained burn above the sustainable rate. Not urgent, but the budget will not last the SLO period unless the cause is fixed."
-          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
-          dashboard_url: http://localhost:3000/d/snip-slo
-
+  # --------------------------------------------------------------- symptoms
   - name: snip-symptoms
     rules:
+      # Metrics are pushed, so there is no `up` series for the service. Being
+      # down is established from outside, by the black-box probe.
       - alert: SnipDown
-        expr: up{job="snip"} == 0
+        expr: probe_success{job="probe", target="snip"} == 0
         for: 1m
-        labels: {severity: page, service: snip}
+        labels: {severity: page, service: snip, tier: app}
         annotations:
-          summary: "snip is down: Prometheus cannot scrape {{ $labels.instance }}"
+          summary: "snip is down: the readiness probe has been failing for a minute"
+          description: "{{ $labels.instance }} is not answering. Burn-rate alerts cannot see this: with no requests served there is no error ratio."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
-          dashboard_url: http://localhost:3000/d/snip-overview
+          dashboard_url: http://localhost:3000/d/synthetics
       - alert: SnipNoTraffic
-        expr: sum(rate(http_requests_total{job="snip"}[5m])) == 0
+        expr: sum(rate(http_server_request_duration_seconds_count{job="snip"}[5m])) == 0
         for: 5m
-        labels: {severity: ticket, service: snip}
+        labels: {severity: ticket, service: snip, tier: app}
         annotations:
           summary: "snip has served no requests for 5 minutes"
           description: "Either nobody can reach the service or the edge is broken. SLO ratios are undefined while there is no traffic, so burn-rate alerts cannot catch this."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-no-traffic
           dashboard_url: http://localhost:3000/d/snip-overview
-      - alert: SyntheticProbeFailing
+      # The service answers probes but its telemetry has stopped arriving:
+      # we are flying blind, and every ratio-based alert is silently disabled.
+      - alert: SnipTelemetryMissing
         expr: |
-          sum(rate(loadgen_requests_total{outcome=~"server_error|network_error"}[5m]))
-          / sum(rate(loadgen_requests_total[5m])) > 0.05
-        for: 3m
-        labels: {severity: page, service: snip}
+          absent(target_info{job="snip"})
+          and on () probe_success{job="probe", target="snip"} == 1
+        for: 5m
+        labels: {severity: ticket, service: snip, tier: app}
         annotations:
-          summary: "{{ $value | humanizePercentage }} of synthetic requests to snip are failing"
-          description: "The client-side view disagrees with (or confirms) the server-side SLI. If only this alert fires, suspect the network path rather than the service."
-          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#synthetic-probe-failing
-          dashboard_url: http://localhost:3000/d/snip-overview
+          summary: "snip is up but no telemetry from it is reaching Prometheus"
+          description: "The OTLP path (SDK -> collector -> Prometheus) is broken somewhere. Check the OpenTelemetry pipeline dashboard before trusting any snip dashboard."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-missing
+          dashboard_url: http://localhost:3000/d/otel-pipeline
       - alert: SnipHandlerPanics
-        expr: increase(http_panics_total{job="snip"}[10m]) > 0
-        labels: {severity: ticket, service: snip}
+        expr: increase(snip_http_panics_total{job="snip"}[10m]) > 0
+        labels: {severity: ticket, service: snip, tier: app}
         annotations:
           summary: "snip recovered from {{ $value | humanize }} handler panic(s) in the last 10 minutes"
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#handler-panics
-          dashboard_url: http://localhost:3000/d/snip-logs
+          dashboard_url: http://localhost:3000/d/snip-errors
+      - alert: SnipCrashLooping
+        expr: resets(process_uptime_seconds{job="snip"}[15m]) > 2
+        labels: {severity: page, service: snip, tier: app}
+        annotations:
+          summary: "snip restarted {{ $value | humanize }} times in 15 minutes"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
+          dashboard_url: http://localhost:3000/d/releases
 
   # Cause-based alerts never page: they exist to shorten diagnosis once a
   # symptom alert has fired.
@@ -93,71 +67,234 @@ groups:
     rules:
       - alert: SnipStoreErrors
         expr: |
-          sum(rate(snip_store_operation_duration_seconds_count{job="snip", result="error"}[5m]))
-          / sum(rate(snip_store_operation_duration_seconds_count{job="snip"}[5m])) > 0.01
+          sum(rate(db_client_operation_duration_seconds_count{job="snip", snip_store_result="error"}[5m]))
+          / sum(rate(db_client_operation_duration_seconds_count{job="snip"}[5m])) > 0.01
         for: 2m
-        labels: {severity: info, service: snip}
+        labels: {severity: info, service: snip, tier: app}
         annotations:
           summary: "{{ $value | humanizePercentage }} of snip store operations are failing"
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#store-errors
-          dashboard_url: http://localhost:3000/d/snip-overview
+          dashboard_url: http://localhost:3000/d/snip-dependencies
       - alert: SnipChaosExperimentActive
         expr: snip_chaos_active{job="snip"} == 1
-        labels: {severity: info, service: snip}
+        labels: {severity: info, service: snip, tier: app}
         annotations:
           summary: "A chaos experiment is injecting faults into snip"
-          description: "Injected error rate {{ with query \"snip_chaos_error_rate\" }}{{ . | first | value | humanizePercentage }}{{ end }}. Errors during this window are intentional."
+          description: "Errors and latency during this window are intentional."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#chaos-experiments
           dashboard_url: http://localhost:3000/d/snip-overview
       - alert: SnipGoroutineLeak
-        expr: go_goroutines{job="snip"} > 2000
+        expr: go_goroutine_count{job="snip"} > 2000
         for: 10m
-        labels: {severity: ticket, service: snip}
+        labels: {severity: ticket, service: snip, tier: app}
         annotations:
           summary: "snip has {{ $value | humanize }} goroutines"
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
-          dashboard_url: http://localhost:3000/d/go-runtime
+          dashboard_url: http://localhost:3000/d/snip-runtime
       - alert: SnipFileDescriptorsNearLimit
-        expr: process_open_fds{job="snip"} / process_max_fds{job="snip"} > 0.8
+        expr: |
+          process_open_file_descriptor_count{job="snip"}
+          / process_open_file_descriptor_limit{job="snip"} > 0.8
         for: 5m
-        labels: {severity: ticket, service: snip}
+        labels: {severity: ticket, service: snip, tier: app}
         annotations:
           summary: "snip is using {{ $value | humanizePercentage }} of its file descriptors"
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
-          dashboard_url: http://localhost:3000/d/go-runtime
+          dashboard_url: http://localhost:3000/d/snip-runtime
+      - alert: SnipStoreNearCapacity
+        expr: snip_links_stored{job="snip"} > 80000
+        for: 10m
+        labels: {severity: ticket, service: snip, tier: app}
+        annotations:
+          summary: "The link store holds {{ $value | humanize }} of 100k links"
+          description: "At the limit, link creation fails with 507. See the capacity dashboard for the forecast."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#saturation
+          dashboard_url: http://localhost:3000/d/capacity
 
+  # ---------------------------------------------- the observability platform
   # If the observability stack is blind, every other alert is meaningless.
-  - name: observability-stack
+  - name: platform-availability
     rules:
+      # Always firing. Its absence at the receiving end means the alerting
+      # path itself is broken (a dead man's switch).
+      - alert: Watchdog
+        expr: vector(1)
+        labels: {severity: none, tier: platform}
+        annotations:
+          summary: "Alerting pipeline heartbeat"
+          description: "This alert always fires. Route it to a heartbeat monitor that pages when it stops arriving."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#watchdog
       - alert: ObservabilityTargetDown
         expr: up{tier="observability"} == 0
         for: 2m
-        labels: {severity: ticket}
+        labels: {severity: ticket, tier: platform}
         annotations:
-          summary: "{{ $labels.job }} is down"
+          summary: "{{ $labels.job }} cannot be scraped"
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
           dashboard_url: http://localhost:3000/d/obs-stack
+      - alert: ObservabilityProbeFailing
+        expr: probe_success{job="probe", tier="observability"} == 0
+        for: 3m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "{{ $labels.target }} is failing its readiness probe"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/synthetics
       - alert: PrometheusRuleEvaluationFailures
         expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
-        labels: {severity: ticket}
+        labels: {severity: ticket, tier: platform}
         annotations:
           summary: "Prometheus failed to evaluate rules in group {{ $labels.rule_group }}"
           description: "SLO recording rules or alerts may be stale."
           runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
-          dashboard_url: http://localhost:3000/d/obs-stack
+          dashboard_url: http://localhost:3000/d/prometheus
+      - alert: PrometheusRuleGroupMissedEvaluations
+        # A ratio, not a count: one skipped iteration after a pause or a clock
+        # adjustment is not a slow rule group; missing one in ten is. When the
+        # cause is a stepping clock, HostClockUnstable inhibits this alert.
+        expr: |
+          rate(prometheus_rule_group_iterations_missed_total[15m])
+            / rate(prometheus_rule_group_iterations_total[15m]) > 0.1
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Rule group {{ $labels.rule_group }} is too slow for its interval"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/prometheus
+      - alert: PrometheusAlertmanagerUnreachable
+        expr: prometheus_notifications_alertmanagers_discovered{job="prometheus"} < 1
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Prometheus has no Alertmanager to send alerts to"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/alerts-oncall
+      - alert: AlertmanagerNotificationsFailing
+        expr: sum by (integration) (rate(alertmanager_notifications_failed_total[5m])) > 0
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Alertmanager is failing to deliver {{ $labels.integration }} notifications"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
+          dashboard_url: http://localhost:3000/d/alerts-oncall
+
+  - name: platform-telemetry-pipeline
+    rules:
+      - alert: CollectorRefusingTelemetry
+        expr: |
+          sum(rate(otelcol_receiver_refused_spans_total[5m]))
+          + sum(rate(otelcol_receiver_refused_metric_points_total[5m]))
+          + sum(rate(otelcol_receiver_refused_log_records_total[5m])) > 0
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "The collector is refusing telemetry ({{ $value | humanize }}/s)"
+          description: "The memory limiter is applying back-pressure. Clients retry, but sustained refusal means data loss."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/otel-pipeline
+      - alert: CollectorExportFailing
+        # Each exporter carries one signal, so at most one branch matches it.
+        expr: |
+          (
+            sum by (exporter) (rate(otelcol_exporter_send_failed_spans_total[5m]))
+            or sum by (exporter) (rate(otelcol_exporter_send_failed_metric_points_total[5m]))
+            or sum by (exporter) (rate(otelcol_exporter_send_failed_log_records_total[5m]))
+          ) > 0
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "The collector cannot deliver telemetry to {{ $labels.exporter }}"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/otel-pipeline
+      - alert: CollectorExportQueueFilling
+        expr: otelcol_exporter_queue_size / otelcol_exporter_queue_capacity > 0.8
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "The collector export queue for {{ $labels.exporter }} is {{ $value | humanizePercentage }} full"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/otel-pipeline
+      - alert: CollectorConfigInvalid
+        expr: alloy_config_last_load_successful == 0
+        for: 1m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Alloy could not load its configuration and is running the previous one"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/otel-pipeline
       - alert: LogPipelineDroppingEntries
         expr: sum(rate(loki_write_dropped_entries_total[5m])) > 0
         for: 5m
-        labels: {severity: ticket}
+        labels: {severity: ticket, tier: platform}
         annotations:
-          summary: "Alloy is dropping log entries on the way to Loki"
-          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
-          dashboard_url: http://localhost:3000/d/obs-stack
-      - alert: TracePipelineDroppingSpans
-        expr: sum(rate(otelcol_exporter_send_failed_spans_total[5m])) > 0
+          summary: "The collector is dropping infrastructure log entries on the way to Loki"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/otel-pipeline
+      - alert: TracesDiscarded
+        expr: sum by (reason) (rate(tempo_discarded_spans_total[5m])) > 0
         for: 5m
-        labels: {severity: ticket}
+        labels: {severity: ticket, tier: platform}
         annotations:
-          summary: "Alloy is failing to export spans to Tempo"
-          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#observability-stack
-          dashboard_url: http://localhost:3000/d/obs-stack
+          summary: "Tempo is discarding spans ({{ $labels.reason }})"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/tempo
+      - alert: LogsDiscarded
+        expr: sum by (reason) (rate(loki_discarded_samples_total[5m])) > 0
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Loki is discarding log lines ({{ $labels.reason }})"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+          dashboard_url: http://localhost:3000/d/loki
+
+  - name: platform-host
+    rules:
+      # The kernel reports boot time as wall-clock time minus uptime, so it
+      # moves only when the wall clock is stepped. NTP normally slews, which
+      # leaves it untouched; repeated steps of whole seconds mean two time
+      # sources are fighting. Every timestamp in the stack comes from this
+      # clock: samples arrive out of order and are rejected, and rule groups
+      # skip or repeat evaluations.
+      - alert: HostClockUnstable
+        expr: |
+          changes(node_boot_time_seconds{job="node"}[15m]) > 2
+          and
+          max_over_time(node_boot_time_seconds{job="node"}[15m])
+            - min_over_time(node_boot_time_seconds{job="node"}[15m]) >= 2
+        for: 5m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "The host clock was stepped {{ $value | humanize }} times in 15 minutes"
+          description: "Wall-clock time on the host running the stack keeps jumping. Expect rejected out-of-order samples, missed rule evaluations and gaps on dashboards until the clock is synchronised to a single source."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#host-clock
+          dashboard_url: http://localhost:3000/d/host
+
+  - name: platform-capacity
+    rules:
+      - alert: MetricCardinalityHigh
+        expr: prometheus_tsdb_head_series{job="prometheus"} > 500000
+        for: 15m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Prometheus holds {{ $value | humanize }} active series"
+          description: "Find the metric responsible on the telemetry cost dashboard before memory becomes the incident."
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#cardinality
+          dashboard_url: http://localhost:3000/d/telemetry-cost
+      - alert: HostMemoryLow
+        expr: node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_bytes{job="node"} < 0.05
+        for: 10m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of host memory is available"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#host
+          dashboard_url: http://localhost:3000/d/host
+      - alert: HostDiskFillingUp
+        expr: |
+          node_filesystem_avail_bytes{job="node"} / node_filesystem_size_bytes{job="node"} < 0.10
+          and node_filesystem_readonly{job="node"} == 0
+        for: 15m
+        labels: {severity: ticket, tier: platform}
+        annotations:
+          summary: "{{ $labels.mountpoint }} has {{ $value | humanizePercentage }} space left"
+          runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#host
+          dashboard_url: http://localhost:3000/d/host

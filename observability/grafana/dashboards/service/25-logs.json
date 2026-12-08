@@ -1,9 +1,10 @@
 {
   "uid": "snip-logs",
   "title": "Snip / Logs",
-  "description": "Structured logs for the service and for the observability stack itself. Every application line carries a trace_id: expand a line and follow 'View trace'.",
+  "description": "Logs for the service (shipped over OTLP, with trace context) and for the observability stack itself (tailed from container stdout). Severity is the `detected_level` field on every record; expand a line and follow 'View trace'.",
   "tags": [
     "sre-suite",
+    "service",
     "snip",
     "logs"
   ],
@@ -79,21 +80,53 @@
         "enable": true,
         "name": "Restarts",
         "iconColor": "blue",
-        "expr": "time() - process_start_time_seconds{job=\"snip\"} < 30",
+        "expr": "process_uptime_seconds{job=\"snip\"} < 45",
         "step": "15s",
         "titleFormat": "snip (re)started",
-        "textFormat": "{{instance}}"
+        "textFormat": "version {{service_version}} on {{instance}}"
       }
     ]
   },
   "links": [
     {
+      "type": "link",
+      "title": "SRE Home",
+      "url": "/d/sre-home",
+      "icon": "home",
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
       "type": "dashboards",
       "tags": [
-        "sre-suite"
+        "service"
       ],
-      "asDropdown": false,
-      "title": "SRE suite",
+      "asDropdown": true,
+      "title": "Service",
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "dashboards",
+      "tags": [
+        "reliability"
+      ],
+      "asDropdown": true,
+      "title": "Reliability",
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "dashboards",
+      "tags": [
+        "platform"
+      ],
+      "asDropdown": true,
+      "title": "Platform",
       "icon": "external link",
       "includeVars": false,
       "keepTime": true,
@@ -110,8 +143,8 @@
           "type": "loki",
           "uid": "loki"
         },
-        "query": "label_values(service)",
-        "definition": "label_values(service)",
+        "query": "label_values(service_name)",
+        "definition": "label_values(service_name)",
         "refresh": 2,
         "sort": 1,
         "multi": true,
@@ -131,18 +164,10 @@
       {
         "name": "level",
         "label": "Level",
-        "type": "query",
-        "datasource": {
-          "type": "loki",
-          "uid": "loki"
-        },
-        "query": "label_values(level)",
-        "definition": "label_values(level)",
-        "refresh": 2,
-        "sort": 1,
+        "type": "custom",
+        "query": "error,warn,info,debug,unknown",
         "multi": true,
         "includeAll": true,
-        "options": [],
         "allValue": ".+",
         "current": {
           "selected": true,
@@ -152,7 +177,39 @@
           "value": [
             "$__all"
           ]
-        }
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": false,
+            "text": "error",
+            "value": "error"
+          },
+          {
+            "selected": false,
+            "text": "warn",
+            "value": "warn"
+          },
+          {
+            "selected": false,
+            "text": "info",
+            "value": "info"
+          },
+          {
+            "selected": false,
+            "text": "debug",
+            "value": "debug"
+          },
+          {
+            "selected": false,
+            "text": "unknown",
+            "value": "unknown"
+          }
+        ]
       },
       {
         "name": "search",
@@ -190,15 +247,15 @@
     },
     {
       "type": "stat",
-      "title": "Matching lines",
-      "description": "Log lines matching the filters over the selected time range.",
+      "title": "Matching records",
+      "description": "Log records matching the filters over the selected time range.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service=~\"$service\", level=~\"$level\"} |~ \"(?i)$search\" [$__range]))",
+          "expr": "sum(count_over_time({service_name=~\"$service\"} | detected_level=~\"$level\" |~ \"(?i)$search\" [$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "instant",
@@ -252,14 +309,14 @@
     {
       "type": "stat",
       "title": "Errors",
-      "description": "Error-level lines over the selected time range.",
+      "description": "Error-level records over the selected time range.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service=~\"$service\", level=\"error\"}[$__range]))",
+          "expr": "sum(count_over_time({service_name=~\"$service\"} | detected_level=\"error\" [$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "instant",
@@ -317,14 +374,14 @@
     {
       "type": "stat",
       "title": "Warnings",
-      "description": "Warn-level lines over the selected time range.",
+      "description": "Warn-level records over the selected time range.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service=~\"$service\", level=\"warn\"}[$__range]))",
+          "expr": "sum(count_over_time({service_name=~\"$service\"} | detected_level=\"warn\" [$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "instant",
@@ -382,14 +439,14 @@
     {
       "type": "stat",
       "title": "Error share",
-      "description": "Share of all lines that are errors.",
+      "description": "Share of all records that are errors.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service=~\"$service\", level=\"error\"}[$__range])) / sum(count_over_time({service=~\"$service\"}[$__range]))",
+          "expr": "sum(count_over_time({service_name=~\"$service\"} | detected_level=\"error\" [$__range])) / sum(count_over_time({service_name=~\"$service\"} [$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "instant",
@@ -459,7 +516,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(bytes_rate({service=~\"$service\"}[$__auto]))",
+          "expr": "sum(bytes_rate({service_name=~\"$service\"} [$__auto]))",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "range",
@@ -511,15 +568,15 @@
     },
     {
       "type": "stat",
-      "title": "Active streams",
-      "description": "Distinct label combinations. Loki cost scales with streams, which is why trace_id is structured metadata and not a label.",
+      "title": "Records with a trace",
+      "description": "Share of application log records that carry a trace_id. Request-scoped records always do; lifecycle records (startup, heartbeat) have no request to belong to.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "count(count by (service, level, container) (count_over_time({service=~\"$service\"}[$__range])))",
+          "expr": "sum(count_over_time({service_name=~\"snip|loadgen\"} | trace_id!=\"\" [$__range])) / sum(count_over_time({service_name=~\"snip|loadgen\"} [$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "instant",
@@ -532,7 +589,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "percentunit",
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -542,7 +599,8 @@
                 "value": null
               }
             ]
-          }
+          },
+          "decimals": 1
         },
         "overrides": []
       },
@@ -571,7 +629,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Lines by level",
+      "title": "Records by level",
       "description": "Log volume by severity for the current filters.",
       "targets": [
         {
@@ -579,8 +637,8 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (level) (count_over_time({service=~\"$service\", level=~\"$level\"} |~ \"(?i)$search\" [$__auto]))",
-          "legendFormat": "{{level}}",
+          "expr": "sum by (detected_level) (count_over_time({service_name=~\"$service\"} | detected_level=~\"$level\" |~ \"(?i)$search\" [$__auto]))",
+          "legendFormat": "{{detected_level}}",
           "editorMode": "code",
           "queryType": "range",
           "refId": "A"
@@ -648,6 +706,36 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "critical"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "fatal"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "warn"
             },
             "properties": [
@@ -679,6 +767,21 @@
             "matcher": {
               "id": "byName",
               "options": "debug"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "trace"
             },
             "properties": [
               {
@@ -729,7 +832,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Lines by service",
+      "title": "Records by service",
       "description": "Who is talking. A component that suddenly gets loud is usually worth a look.",
       "targets": [
         {
@@ -737,8 +840,8 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (service) (count_over_time({service=~\"$service\", level=~\"$level\"} |~ \"(?i)$search\" [$__auto]))",
-          "legendFormat": "{{service}}",
+          "expr": "sum by (service_name) (count_over_time({service_name=~\"$service\"} | detected_level=~\"$level\" |~ \"(?i)$search\" [$__auto]))",
+          "legendFormat": "{{service_name}}",
           "editorMode": "code",
           "queryType": "range",
           "refId": "A"
@@ -832,8 +935,8 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (status) (count_over_time({service=\"snip\"} | json | msg=\"http request\" [$__auto]))",
-          "legendFormat": "{{status}}",
+          "expr": "sum by (http_response_status_code) (count_over_time({service_name=\"snip\"} | http_route!=\"\" or error_type=\"route_not_found\" [$__auto]))",
+          "legendFormat": "{{http_response_status_code}}",
           "editorMode": "code",
           "queryType": "range",
           "refId": "A"
@@ -968,15 +1071,15 @@
     {
       "type": "timeseries",
       "title": "p95 request duration by route (from access logs)",
-      "description": "Exact percentiles computed from every access log line, not interpolated from buckets.",
+      "description": "Exact percentiles computed from every access log record, not interpolated from buckets.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "quantile_over_time(0.95, {service=\"snip\"} | json | msg=\"http request\" | unwrap duration_ms [$__auto]) by (route)",
-          "legendFormat": "{{route}}",
+          "expr": "quantile_over_time(0.95, {service_name=\"snip\"} | http_route!=\"\" | unwrap duration_ms [$__auto]) by (http_route)",
+          "legendFormat": "{{http_route}}",
           "editorMode": "code",
           "queryType": "range",
           "refId": "A"
@@ -1057,8 +1160,8 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "topk(10, sum by (service, level, msg, error) (count_over_time({service=~\"snip|loadgen\", level=~\"warn|error\"} | json | __error__=\"\" [$__range])))",
-          "legendFormat": "{{service}} {{level}}: {{msg}} {{error}}",
+          "expr": "topk(10, sum by (service_name, detected_level, msg) (count_over_time({service_name=~\"snip|loadgen\"} | detected_level=~\"warn|error\" | label_format msg=`{{ __line__ }}` [$__range])))",
+          "legendFormat": "{{service_name}} {{detected_level}}: {{msg}}",
           "editorMode": "code",
           "queryType": "instant",
           "refId": "A"
@@ -1119,7 +1222,7 @@
     {
       "type": "row",
       "id": 14,
-      "title": "Log lines",
+      "title": "Log records",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -1132,14 +1235,14 @@
     {
       "type": "logs",
       "title": "Logs",
-      "description": "Filtered by the variables at the top. Expand a line for parsed fields and the trace link.",
+      "description": "Filtered by the variables at the top. Expand a record for its attributes and the trace link.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service=~\"$service\", level=~\"$level\"} |~ \"(?i)$search\"",
+          "expr": "{service_name=~\"$service\"} | detected_level=~\"$level\" |~ \"(?i)$search\"",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "range",
@@ -1173,14 +1276,14 @@
     {
       "type": "logs",
       "title": "Slow requests (>200ms)",
-      "description": "Access log lines for slow requests, each with a trace link.",
+      "description": "Access log records for slow requests, each with a trace link.",
       "targets": [
         {
           "datasource": {
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service=\"snip\"} | json | msg=\"http request\" | duration_ms > 200",
+          "expr": "{service_name=\"snip\"} | http_route!=\"\" | duration_ms > 200",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "range",
@@ -1221,7 +1324,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service=~\"snip|loadgen\"} |~ \"chaos|server started|shutdown|load generation\"",
+          "expr": "{service_name=~\"snip|loadgen\"} |~ \"chaos|server started|shutdown|load generation\"",
           "legendFormat": "",
           "editorMode": "code",
           "queryType": "range",

@@ -1,0 +1,11 @@
+# Blackbox exporter modules. Probes run from inside the compose network, so
+# they measure the path a neighbouring service would take.
+modules:
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http:
+      method: GET
+      preferred_ip_protocol: ip4
+      valid_status_codes: []   # defaults to 2xx
+      follow_redirects: false

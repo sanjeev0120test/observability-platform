@@ -1,0 +1,243 @@
+# Unit tests for the recording and alerting rules:
+#
+#   promtool test rules observability/prometheus/tests/rules_test.yml
+#
+# Alerts are code that only runs during incidents, which is the worst time to
+# discover a typo. These tests replay synthetic incidents through the real
+# rule files and assert on exactly which alerts fire, with which labels.
+rule_files:
+  - ../rules/slo.rules.yml
+  - ../rules/alerts.rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  # ------------------------------------------------------------------------
+  - name: a healthy service burns no budget and pages nobody
+    interval: 15s
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="200"}'
+        values: '0+1500x240'
+      - series: 'http_server_request_duration_seconds_bucket{job="snip", le="0.25"}'
+        values: '0+1500x240'
+      - series: 'probe_success{job="probe", target="snip", tier="app", instance="http://snip:8080/readyz"}'
+        values: '1x240'
+      - series: 'target_info{job="snip"}'
+        values: '1x240'
+    promql_expr_test:
+      - expr: slo:burn_rate:ratio_rate5m{service="snip", slo="availability"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'slo:burn_rate:ratio_rate5m{service="snip", slo="availability", tier="app"}'
+            value: 0
+      - expr: slo:burn_rate:ratio_rate1h{service="snip", slo="latency"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'slo:burn_rate:ratio_rate1h{service="snip", slo="latency", tier="app"}'
+            value: 0
+      - expr: slo:objective:ratio{service="snip", slo="availability"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'slo:objective:ratio{service="snip", slo="availability", tier="app"}'
+            value: 0.999
+    alert_rule_test:
+      - {eval_time: 30m, alertname: SLOErrorBudgetFastBurn, exp_alerts: []}
+      - {eval_time: 30m, alertname: SLOErrorBudgetBurn, exp_alerts: []}
+      - {eval_time: 30m, alertname: SLOErrorBudgetSlowBurn, exp_alerts: []}
+      - {eval_time: 30m, alertname: SnipDown, exp_alerts: []}
+      - {eval_time: 30m, alertname: SnipNoTraffic, exp_alerts: []}
+      - {eval_time: 30m, alertname: SnipTelemetryMissing, exp_alerts: []}
+
+  # ------------------------------------------------------------------------
+  - name: 5% of requests failing pages within minutes (availability, 50x burn)
+    interval: 15s
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="200"}'
+        values: '0+1425x240'
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="503"}'
+        values: '0+75x240'
+      - series: 'http_server_request_duration_seconds_bucket{job="snip", le="0.25"}'
+        values: '0+1500x240'
+    alert_rule_test:
+      # Not yet: the `for` clause holds the page back for a minute.
+      - {eval_time: 30s, alertname: SLOErrorBudgetFastBurn, exp_alerts: []}
+      - eval_time: 10m
+        alertname: SLOErrorBudgetFastBurn
+        exp_alerts:
+          - exp_labels: {severity: page, burn: fast, service: snip, slo: availability, tier: app}
+            exp_annotations:
+              summary: "snip/availability is burning its error budget 50x too fast"
+              description: "Burn rate over both 1h and 5m is above 14.4x: 2% of the 30-day error budget is consumed every hour and all of it would be gone in about 2 days."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+              dashboard_url: http://localhost:3000/d/slo-detail?var-slo_service=snip&var-slo_name=availability
+      - eval_time: 10m
+        alertname: SLOErrorBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: page, burn: medium, service: snip, slo: availability, tier: app}
+            exp_annotations:
+              summary: "snip/availability is burning its error budget 50x too fast"
+              description: "Burn rate over both 6h and 30m is above 6x: 5% of the 30-day error budget is consumed every 6 hours and all of it would be gone in 5 days."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+              dashboard_url: http://localhost:3000/d/slo-detail?var-slo_service=snip&var-slo_name=availability
+
+  # ------------------------------------------------------------------------
+  - name: 10% of requests slow pages on the medium window only (latency, 10x burn)
+    interval: 15s
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="200"}'
+        values: '0+1500x240'
+      - series: 'http_server_request_duration_seconds_bucket{job="snip", le="0.25"}'
+        values: '0+1350x240'
+    alert_rule_test:
+      # 10x is below the 14.4x fast-burn threshold...
+      - {eval_time: 20m, alertname: SLOErrorBudgetFastBurn, exp_alerts: []}
+      # ...but above the 6x medium-burn threshold.
+      - eval_time: 20m
+        alertname: SLOErrorBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: page, burn: medium, service: snip, slo: latency, tier: app}
+            exp_annotations:
+              summary: "snip/latency is burning its error budget 10x too fast"
+              description: "Burn rate over both 6h and 30m is above 6x: 5% of the 30-day error budget is consumed every 6 hours and all of it would be gone in 5 days."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+              dashboard_url: http://localhost:3000/d/slo-detail?var-slo_service=snip&var-slo_name=latency
+
+  # ------------------------------------------------------------------------
+  - name: client errors (4xx) never burn the availability budget
+    interval: 15s
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="200"}'
+        values: '0+750x240'
+      - series: 'http_server_request_duration_seconds_count{job="snip", http_response_status_code="404"}'
+        values: '0+750x240'
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate5m{service="snip", slo="availability"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'slo:sli_error:ratio_rate5m{service="snip", slo="availability", tier="app"}'
+            value: 0
+
+  # ------------------------------------------------------------------------
+  - name: a failing readiness probe pages even with no traffic at all
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="probe", target="snip", tier="app", instance="http://snip:8080/readyz"}'
+        values: '1x8 0x40'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: SnipDown, exp_alerts: []}
+      - eval_time: 5m
+        alertname: SnipDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: snip
+              tier: app
+              job: probe
+              target: snip
+              instance: http://snip:8080/readyz
+            exp_annotations:
+              summary: "snip is down: the readiness probe has been failing for a minute"
+              description: "http://snip:8080/readyz is not answering. Burn-rate alerts cannot see this: with no requests served there is no error ratio."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#snip-down
+              dashboard_url: http://localhost:3000/d/synthetics
+
+  # ------------------------------------------------------------------------
+  - name: a service that is up but silent raises a telemetry alert
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="probe", target="snip", tier="app", instance="http://snip:8080/readyz"}'
+        values: '1x60'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: SnipTelemetryMissing, exp_alerts: []}
+      - eval_time: 7m
+        alertname: SnipTelemetryMissing
+        exp_alerts:
+          - exp_labels: {severity: ticket, service: snip, tier: app, job: snip}
+            exp_annotations:
+              summary: "snip is up but no telemetry from it is reaching Prometheus"
+              description: "The OTLP path (SDK -> collector -> Prometheus) is broken somewhere. Check the OpenTelemetry pipeline dashboard before trusting any snip dashboard."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-missing
+              dashboard_url: http://localhost:3000/d/otel-pipeline
+
+  # ------------------------------------------------------------------------
+  - name: the collector losing spans burns the platform's delivery SLO
+    interval: 15s
+    input_series:
+      - series: 'otelcol_receiver_accepted_spans_total{job="alloy"}'
+        values: '0+1500x240'
+      - series: 'otelcol_exporter_send_failed_spans_total{job="alloy", exporter="otelcol.exporter.otlp.tempo"}'
+        values: '0+150x240'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SLOErrorBudgetFastBurn
+        exp_alerts:
+          - exp_labels: {severity: page, burn: fast, service: telemetry-pipeline, slo: trace-delivery, tier: platform}
+            exp_annotations:
+              summary: "telemetry-pipeline/trace-delivery is burning its error budget 100x too fast"
+              description: "Burn rate over both 1h and 5m is above 14.4x: 2% of the 30-day error budget is consumed every hour and all of it would be gone in about 2 days."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#slo-error-budget-burn
+              dashboard_url: http://localhost:3000/d/slo-detail?var-slo_service=telemetry-pipeline&var-slo_name=trace-delivery
+      - eval_time: 10m
+        alertname: CollectorExportFailing
+        exp_alerts:
+          - exp_labels: {severity: ticket, tier: platform, exporter: otelcol.exporter.otlp.tempo}
+            exp_annotations:
+              summary: "The collector cannot deliver telemetry to otelcol.exporter.otlp.tempo"
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+              dashboard_url: http://localhost:3000/d/otel-pipeline
+
+  # ------------------------------------------------------------------------
+  - name: back-pressure at the collector raises a ticket, whichever signal is refused
+    interval: 15s
+    input_series:
+      - series: 'otelcol_receiver_refused_spans_total{job="alloy", receiver="otelcol.receiver.otlp.default", transport="http"}'
+        values: '0x60'
+      - series: 'otelcol_receiver_refused_metric_points_total{job="alloy", receiver="otelcol.receiver.otlp.default", transport="http"}'
+        values: '0x60'
+      - series: 'otelcol_receiver_refused_log_records_total{job="alloy", receiver="otelcol.receiver.otlp.default", transport="http"}'
+        values: '0+30x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CollectorRefusingTelemetry
+        exp_alerts:
+          - exp_labels: {severity: ticket, tier: platform}
+            exp_annotations:
+              summary: "The collector is refusing telemetry (2/s)"
+              description: "The memory limiter is applying back-pressure. Clients retry, but sustained refusal means data loss."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#telemetry-pipeline
+              dashboard_url: http://localhost:3000/d/otel-pipeline
+
+  # ------------------------------------------------------------------------
+  - name: a wall clock that keeps stepping raises a ticket; one correction does not
+    interval: 15s
+    input_series:
+      # Boot time jumps back and forth by 11 seconds: two time sources fighting.
+      - series: 'node_boot_time_seconds{job="node", instance="flapping"}'
+        values: '1000x8 1011x8 1000x8 1011x8 1000x8 1011x8 1000x8 1011x8'
+      # A single step, as when NTP corrects the clock once after boot.
+      - series: 'node_boot_time_seconds{job="node", instance="corrected-once"}'
+        values: '1000x8 1011x56'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HostClockUnstable
+        exp_alerts:
+          - exp_labels: {severity: ticket, tier: platform, job: node, instance: flapping}
+            exp_annotations:
+              summary: "The host clock was stepped 6 times in 15 minutes"
+              description: "Wall-clock time on the host running the stack keeps jumping. Expect rejected out-of-order samples, missed rule evaluations and gaps on dashboards until the clock is synchronised to a single source."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#host-clock
+              dashboard_url: http://localhost:3000/d/host
+
+  # ------------------------------------------------------------------------
+  - name: the watchdog always fires
+    interval: 15s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: none, tier: platform}
+            exp_annotations:
+              summary: "Alerting pipeline heartbeat"
+              description: "This alert always fires. Route it to a heartbeat monitor that pages when it stops arriving."
+              runbook_url: https://github.com/sanjeev0120test/observability-platform/blob/main/docs/runbooks.md#watchdog

@@ -1,10 +1,37 @@
+# Prometheus is the metrics backend. It receives metrics three ways:
+#
+#   OTLP          /api/v1/otlp    application metrics, pushed by the collector
+#   remote write  /api/v1/write   Tempo span metrics and host metrics
+#   scrape                        the observability stack itself, and probes
+#
+# Applications are not scraped. Their identity comes from OpenTelemetry
+# resource attributes: service.name becomes `job` and service.instance.id
+# becomes `instance`, exactly as the OTLP/Prometheus compatibility spec says.
 global:
-  scrape_interval: 5s
-  scrape_timeout: 4s
+  scrape_interval: 15s
+  scrape_timeout: 10s
   evaluation_interval: 15s
   external_labels:
     cluster: local
-    environment: local
+
+otlp:
+  # Resource attributes promoted to labels on every series. Everything else
+  # stays queryable through a join on target_info.
+  promote_resource_attributes:
+    - service.name
+    - service.version
+    - deployment.environment.name
+  # http.server.request.duration (s) -> http_server_request_duration_seconds
+  translation_strategy: UnderscoreEscapingWithSuffixes
+
+# Out-of-order ingestion is deliberately left off (out_of_order_time_window
+# defaults to 0). OTLP samples carry the timestamp of the process that made
+# them, so if a clock steps backwards an "accepted" out-of-order sample of a
+# cumulative counter looks like a counter reset, and rate() turns that into a
+# spike the size of the counter. Rejecting the sample instead costs one
+# export interval of data, and the collector reports it as a failed export.
+# In-order delivery is the collector's job: see the single-consumer export
+# queue in alloy/config.alloy.
 
 rule_files:
   - /etc/prometheus/rules/*.yml
@@ -15,44 +42,78 @@ alerting:
         - targets: ["alertmanager:9093"]
 
 scrape_configs:
-  # --- the workload -------------------------------------------------------
-  - job_name: snip
-    static_configs:
-      - targets: ["snip:8080"]
-        labels: {service: snip, tier: app}
-
-  - job_name: loadgen
-    static_configs:
-      - targets: ["loadgen:9100"]
-        labels: {service: loadgen, tier: synthetic}
-
-  # --- the observability stack observes itself ------------------------------
+  # --- the observability stack observes itself -----------------------------
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
-        labels: {service: prometheus, tier: observability}
+        labels: {tier: observability}
 
   - job_name: alertmanager
     static_configs:
       - targets: ["alertmanager:9093"]
-        labels: {service: alertmanager, tier: observability}
+        labels: {tier: observability}
 
   - job_name: loki
     static_configs:
       - targets: ["loki:3100"]
-        labels: {service: loki, tier: observability}
+        labels: {tier: observability}
 
   - job_name: tempo
     static_configs:
       - targets: ["tempo:3200"]
-        labels: {service: tempo, tier: observability}
+        labels: {tier: observability}
+
+  - job_name: pyroscope
+    static_configs:
+      - targets: ["pyroscope:4040"]
+        labels: {tier: observability}
 
   - job_name: alloy
     static_configs:
       - targets: ["alloy:12345"]
-        labels: {service: alloy, tier: observability}
+        labels: {tier: observability}
 
   - job_name: grafana
     static_configs:
       - targets: ["grafana:3000"]
-        labels: {service: grafana, tier: observability}
+        labels: {tier: observability}
+
+  - job_name: blackbox-exporter
+    static_configs:
+      - targets: ["blackbox:9115"]
+        labels: {tier: observability}
+
+  # --- black-box probes ------------------------------------------------------
+  # Pushed metrics cannot tell "the service is down" from "the service is
+  # idle", so liveness is measured from outside. `target` names what is being
+  # probed; `instance` is the probed URL.
+  - job_name: probe
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ["http://snip:8080/readyz"]
+        labels: {target: snip, tier: app}
+      - targets: ["http://snip:8080/"]
+        labels: {target: snip-ui, tier: app}
+      - targets: ["http://grafana:3000/api/health"]
+        labels: {target: grafana, tier: observability}
+      - targets: ["http://prometheus:9090/-/ready"]
+        labels: {target: prometheus, tier: observability}
+      - targets: ["http://alertmanager:9093/-/ready"]
+        labels: {target: alertmanager, tier: observability}
+      - targets: ["http://loki:3100/ready"]
+        labels: {target: loki, tier: observability}
+      - targets: ["http://tempo:3200/ready"]
+        labels: {target: tempo, tier: observability}
+      - targets: ["http://pyroscope:4040/ready"]
+        labels: {target: pyroscope, tier: observability}
+      - targets: ["http://alloy:12345/-/ready"]
+        labels: {target: alloy, tier: observability}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115

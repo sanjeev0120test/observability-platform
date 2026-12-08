@@ -10,30 +10,27 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
 //go:embed index.html
 var indexHTML []byte
 
+// scope is the instrumentation scope name of everything this package emits.
+const scope = "github.com/sanjeev0120test/observability-platform/app/cmd/snip"
+
 // Config is the runtime configuration of the service.
 type Config struct {
 	Addr             string
+	AdminAddr        string
 	PublicURL        string
-	LogLevel         string
-	Env              string
-	SampleRatio      float64
 	StoreLatency     time.Duration
 	StoreFailureRate float64
 	CacheTTL         time.Duration
@@ -44,7 +41,8 @@ type Config struct {
 type App struct {
 	cfg    Config
 	log    *slog.Logger
-	reg    *prometheus.Registry
+	tp     trace.TracerProvider
+	mp     metric.MeterProvider
 	m      *metrics
 	chaos  *Chaos
 	store  *Store
@@ -53,48 +51,80 @@ type App struct {
 	ready  atomic.Bool
 }
 
-func NewApp(cfg Config, log *slog.Logger) *App {
+// NewApp wires the service to the given telemetry providers. Providers are
+// injected rather than read from globals so tests can observe exactly what
+// the service emits.
+func NewApp(cfg Config, log *slog.Logger, tp trace.TracerProvider, mp metric.MeterProvider) (*App, error) {
 	if cfg.MaxLinks <= 0 {
 		cfg.MaxLinks = 100_000
 	}
-	a := &App{cfg: cfg, log: log, reg: newRegistry(), chaos: &Chaos{}, tracer: otel.Tracer("snip")}
-	a.m = newMetrics(a.reg, a.chaos, version, commit)
+	meter := mp.Meter(scope, metric.WithInstrumentationVersion(version))
+	m, err := newMetrics(meter)
+	if err != nil {
+		return nil, err
+	}
+	a := &App{
+		cfg: cfg, log: log, tp: tp, mp: mp, m: m, chaos: &Chaos{},
+		tracer: tp.Tracer(scope, trace.WithInstrumentationVersion(version)),
+	}
 	a.store = NewStore(cfg.MaxLinks, cfg.StoreLatency, cfg.StoreFailureRate, a.chaos, a.m, a.tracer)
 	a.cache = newCache(cfg.CacheTTL, 5000, a.m)
+	if err := registerGauges(meter, a.store, a.cache, a.chaos); err != nil {
+		return nil, err
+	}
+	// Export the panic counter from zero. A counter that first appears with
+	// the value 1 has no earlier sample to be compared with, so increase()
+	// would miss the very event it exists to report.
+	a.m.panics.Add(context.Background(), 0)
 	a.ready.Store(true)
-	return a
+	return a, nil
 }
 
-// Routes builds the HTTP handler. User-facing routes are instrumented with
-// the bounded route pattern as their label; operational endpoints (health,
-// metrics, admin) are deliberately left out of the RED metrics so that
-// scrapes and probes cannot dilute the SLIs.
+// Routes builds the HTTP handler.
+//
+// User-facing routes are instrumented by otelhttp, which produces the server
+// span and http.server.request.duration with http.route taken from the
+// matched ServeMux pattern - a bounded value by construction. Operational
+// endpoints (health, admin) bypass the instrumentation entirely so probes
+// cannot dilute the SLIs. A request that matches no route gets no http.route
+// attribute, as the HTTP semantic conventions require, so path scanning can
+// never mint new time series.
 func (a *App) Routes() http.Handler {
-	mux := http.NewServeMux()
-	mux.Handle("GET /{$}", a.instrument("/", a.handleIndex))
-	mux.Handle("POST /api/v1/links", a.instrument("/api/v1/links", a.handleCreate))
-	mux.Handle("GET /api/v1/links/{code}", a.instrument("/api/v1/links/{code}", a.handleGet))
-	mux.Handle("GET /r/{code}", a.instrument("/r/{code}", a.handleRedirect))
-	mux.Handle("/", a.instrument("unmatched", a.handleNotFound))
+	api := http.NewServeMux()
+	api.HandleFunc("GET /{$}", a.handleIndex)
+	api.HandleFunc("POST /api/v1/links", a.handleCreate)
+	api.HandleFunc("GET /api/v1/links/{code}", a.handleGet)
+	api.HandleFunc("GET /r/{code}", a.handleRedirect)
 
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	ops := http.NewServeMux()
+	ops.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+	ops.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !a.ready.Load() {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "shutting down"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
-	mux.Handle("GET /metrics", promhttp.HandlerFor(a.reg, promhttp.HandlerOpts{EnableOpenMetrics: true}))
-	mux.HandleFunc("GET /admin/chaos", a.handleChaosGet)
-	mux.HandleFunc("POST /admin/chaos", a.handleChaosSet)
-	mux.HandleFunc("DELETE /admin/chaos", a.handleChaosClear)
-	return mux
+	ops.HandleFunc("GET /admin/chaos", a.handleChaosGet)
+	ops.HandleFunc("POST /admin/chaos", a.handleChaosSet)
+	ops.HandleFunc("DELETE /admin/chaos", a.handleChaosClear)
+
+	instrumented := otelhttp.NewHandler(a.observe(api), "snip",
+		otelhttp.WithTracerProvider(a.tp),
+		otelhttp.WithMeterProvider(a.mp),
+	)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := ops.Handler(r); pattern != "" {
+			ops.ServeHTTP(w, r)
+			return
+		}
+		instrumented.ServeHTTP(w, r)
+	})
 }
 
-// statusWriter captures what the handler wrote so the middleware can record it.
+// statusWriter captures what the handler wrote so the middleware can log it.
 type statusWriter struct {
 	http.ResponseWriter
 	status  int
@@ -118,54 +148,62 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// instrument is the single place where a request becomes telemetry: one
-// server span, one RED observation (with a trace exemplar) and one access
-// log line that carries the same trace_id.
-func (a *App) instrument(route string, next http.HandlerFunc) http.Handler {
+// observe runs inside the otelhttp handler and adds what that instrumentation
+// does not provide: the in-flight gauge, panic recovery, a response-size
+// histogram and one access-log record per request carrying the same trace
+// context as the span.
+//
+// It must pass the request through without copying it: ServeMux records the
+// matched pattern on the request it is given, and otelhttp reads it from that
+// same request afterwards to fill in http.route.
+func (a *App) observe(api *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		ctx, span := a.tracer.Start(ctx, r.Method+" "+route,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(
-				attribute.String("http.request.method", r.Method),
-				attribute.String("http.route", route),
-				attribute.String("url.path", r.URL.Path),
-				attribute.String("user_agent.original", r.UserAgent()),
-			))
-		defer span.End()
+		ctx := r.Context()
+		span := trace.SpanFromContext(ctx)
 
-		a.m.inFlight.Inc()
-		defer a.m.inFlight.Dec()
+		inFlight := metric.WithAttributes(
+			attribute.String("http.request.method", r.Method),
+			attribute.String("url.scheme", "http"),
+		)
+		a.m.activeRequests.Add(ctx, 1, inFlight)
+		defer a.m.activeRequests.Add(ctx, -1, inFlight)
 
 		rw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		func() {
 			defer func() {
 				if rec := recover(); rec != nil {
-					a.m.panics.Inc()
-					a.log.ErrorContext(ctx, "handler panic", "route", route, "panic", fmt.Sprint(rec))
+					a.m.panics.Add(ctx, 1)
+					a.log.ErrorContext(ctx, "handler panic", "panic", fmt.Sprint(rec))
 					a.fail(rw, http.StatusInternalServerError, "panic", "internal error")
 				}
 			}()
-			next(rw, r.WithContext(ctx))
+			if _, pattern := api.Handler(r); pattern == "" {
+				a.fail(rw, http.StatusNotFound, "route_not_found", "no such route")
+				return
+			}
+			api.ServeHTTP(rw, r)
 		}()
 
 		elapsed := time.Since(start)
-		status := strconv.Itoa(rw.status)
-		span.SetAttributes(attribute.Int("http.response.status_code", rw.status))
-		if rw.status >= 500 {
-			span.SetStatus(codes.Error, rw.errCode)
+		route := routeOf(r.Pattern)
+		if route != "" {
+			// otelhttp names the span after the route and labels its metrics
+			// with it, but leaves the span attribute to the application.
+			span.SetAttributes(attribute.String("http.route", route))
+		}
+		if rw.errCode != "" && rw.status >= 500 {
+			span.SetAttributes(keyErrorType.String(rw.errCode))
 		}
 
-		a.m.requests.WithLabelValues(r.Method, route, status).Inc()
-		a.m.respSize.WithLabelValues(route).Add(float64(rw.bytes))
-		hist := a.m.duration.WithLabelValues(r.Method, route)
-		if sc := span.SpanContext(); sc.IsSampled() {
-			hist.(prometheus.ExemplarObserver).ObserveWithExemplar(elapsed.Seconds(),
-				prometheus.Labels{"trace_id": sc.TraceID().String()})
-		} else {
-			hist.Observe(elapsed.Seconds())
+		sizeAttrs := []attribute.KeyValue{
+			attribute.String("http.request.method", r.Method),
+			attribute.Int("http.response.status_code", rw.status),
 		}
+		if route != "" {
+			sizeAttrs = append(sizeAttrs, attribute.String("http.route", route))
+		}
+		a.m.responseSize.Record(ctx, int64(rw.bytes), metric.WithAttributes(sizeAttrs...))
 
 		level := slog.LevelInfo
 		switch {
@@ -174,21 +212,32 @@ func (a *App) instrument(route string, next http.HandlerFunc) http.Handler {
 		case rw.status >= 400:
 			level = slog.LevelWarn
 		}
+		// Attribute names are the HTTP semantic conventions, so a log record
+		// and the span it belongs to can be filtered with the same keys.
 		attrs := []slog.Attr{
-			slog.String("method", r.Method),
-			slog.String("route", route),
-			slog.String("path", r.URL.Path),
-			slog.Int("status", rw.status),
+			slog.String("http.request.method", r.Method),
+			slog.String("http.route", route),
+			slog.String("url.path", r.URL.Path),
+			slog.Int("http.response.status_code", rw.status),
 			slog.Float64("duration_ms", float64(elapsed.Microseconds())/1000),
-			slog.Int("bytes", rw.bytes),
-			slog.String("client_ip", clientIP(r)),
-			slog.String("user_agent", r.UserAgent()),
+			slog.Int("http.response.body.size", rw.bytes),
+			slog.String("client.address", clientIP(r)),
+			slog.String("user_agent.original", r.UserAgent()),
 		}
 		if rw.errCode != "" {
-			attrs = append(attrs, slog.String("error", rw.errCode))
+			attrs = append(attrs, slog.String("error.type", rw.errCode))
 		}
 		a.log.LogAttrs(ctx, level, "http request", attrs...)
 	})
+}
+
+// routeOf strips the method from a ServeMux pattern ("GET /r/{code}" ->
+// "/r/{code}"). It returns "" when no route matched.
+func routeOf(pattern string) string {
+	if i := strings.IndexByte(pattern, '/'); i >= 0 {
+		return pattern[i:]
+	}
+	return ""
 }
 
 type linkView struct {
@@ -214,28 +263,25 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(indexHTML)
 }
 
-func (a *App) handleNotFound(w http.ResponseWriter, _ *http.Request) {
-	a.fail(w, http.StatusNotFound, "route_not_found", "no such route")
-}
-
 func (a *App) handleCreate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	var req struct {
 		URL string `json:"url"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.m.validationFailures.WithLabelValues("invalid_json").Inc()
+		a.m.validationFailures.Add(ctx, 1, metric.WithAttributes(keyValidationReason.String("invalid_json")))
 		a.fail(w, http.StatusBadRequest, "invalid_json", `body must be JSON like {"url": "https://example.com"}`)
 		return
 	}
 	target, reason := validateURL(req.URL)
 	if reason != "" {
-		a.m.validationFailures.WithLabelValues(reason).Inc()
+		a.m.validationFailures.Add(ctx, 1, metric.WithAttributes(keyValidationReason.String(reason)))
 		a.fail(w, http.StatusBadRequest, "invalid_url_"+reason, "url must be an absolute http(s) URL of at most 2048 characters")
 		return
 	}
 
-	link, created, err := a.store.Put(r.Context(), target)
+	link, created, err := a.store.Put(ctx, target)
 	if err != nil {
 		a.storeError(w, r, "put", err)
 		return
@@ -243,12 +289,12 @@ func (a *App) handleCreate(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
-		a.m.linksCreated.Inc()
+		a.m.linksCreated.Add(ctx, 1)
 		host := ""
 		if u, perr := url.Parse(link.URL); perr == nil {
 			host = u.Host
 		}
-		a.log.InfoContext(r.Context(), "link created", "code", link.Code, "target_host", host)
+		a.log.InfoContext(ctx, "link created", "snip.code", link.Code, "snip.target_host", host)
 	}
 	writeJSON(w, status, a.view(link))
 }
@@ -262,18 +308,26 @@ func (a *App) handleGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.view(link))
 }
 
-func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
-	code := r.PathValue("code")
-	trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("snip.code", code))
+var (
+	redirectHit   = metric.WithAttributes(keyRedirectResult.String("hit"))
+	redirectMiss  = metric.WithAttributes(keyRedirectResult.String("miss"))
+	redirectError = metric.WithAttributes(keyRedirectResult.String("error"))
+)
 
-	target, ok := a.cache.get(code)
+func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	code := r.PathValue("code")
+	// The short code is high-cardinality, so it goes on the span, not a metric.
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("snip.code", code))
+
+	target, ok := a.cache.get(ctx, code)
 	if !ok {
-		link, err := a.store.Get(r.Context(), code)
+		link, err := a.store.Get(ctx, code)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
-				a.m.redirects.WithLabelValues("miss").Inc()
+				a.m.redirects.Add(ctx, 1, redirectMiss)
 			} else {
-				a.m.redirects.WithLabelValues("error").Inc()
+				a.m.redirects.Add(ctx, 1, redirectError)
 			}
 			a.storeError(w, r, "get", err)
 			return
@@ -282,8 +336,8 @@ func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
 		a.cache.set(code, target)
 	}
 	a.store.Hit(code)
-	a.m.redirects.WithLabelValues("hit").Inc()
-	a.log.DebugContext(r.Context(), "redirect", "code", code)
+	a.m.redirects.Add(ctx, 1, redirectHit)
+	a.log.DebugContext(ctx, "redirect", "snip.code", code)
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
@@ -296,10 +350,10 @@ func (a *App) storeError(w http.ResponseWriter, r *http.Request, op string, err 
 	case errors.Is(err, context.Canceled):
 		a.fail(w, 499, "client_closed_request", "client closed the request")
 	case errors.Is(err, ErrFull):
-		a.log.ErrorContext(r.Context(), "store operation failed", "op", op, "error", err.Error())
+		a.log.ErrorContext(r.Context(), "store operation failed", "db.operation.name", op, "error", err.Error())
 		a.fail(w, http.StatusInsufficientStorage, "store_full", "link store is full")
 	default:
-		a.log.ErrorContext(r.Context(), "store operation failed", "op", op, "error", err.Error())
+		a.log.ErrorContext(r.Context(), "store operation failed", "db.operation.name", op, "error", err.Error())
 		a.fail(w, http.StatusServiceUnavailable, "store_unavailable", "link store is temporarily unavailable")
 	}
 }

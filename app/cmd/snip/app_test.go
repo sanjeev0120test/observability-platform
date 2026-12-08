@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -9,15 +10,119 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
+
+// testEnv is a running service wired to in-memory telemetry, so tests can
+// assert on exactly what the service would export.
+type testEnv struct {
+	app    *App
+	srv    *httptest.Server
+	reader *sdkmetric.ManualReader
+	spans  *tracetest.SpanRecorder
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	spans := tracetest.NewSpanRecorder()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+
+	app, err := NewApp(Config{PublicURL: "http://snip.test", CacheTTL: time.Minute},
+		slog.New(slog.NewTextHandler(io.Discard, nil)), tp, mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(app.Routes())
+	t.Cleanup(srv.Close)
+	return &testEnv{app: app, srv: srv, reader: reader, spans: spans}
+}
 
 func newTestServer(t *testing.T) (*App, *httptest.Server) {
 	t.Helper()
-	app := NewApp(Config{PublicURL: "http://snip.test", CacheTTL: time.Minute},
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-	srv := httptest.NewServer(app.Routes())
-	t.Cleanup(srv.Close)
-	return app, srv
+	env := newTestEnv(t)
+	return env.app, env.srv
+}
+
+// point is one exported data point, flattened for assertions.
+type point struct {
+	attrs map[string]string
+	value float64
+}
+
+// collect returns every data point of the named metric.
+func (e *testEnv) collect(t *testing.T, name string) []point {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := e.reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	flatten := func(set attribute.Set) map[string]string {
+		out := map[string]string{}
+		for _, kv := range set.ToSlice() {
+			out[string(kv.Key)] = kv.Value.Emit()
+		}
+		return out
+	}
+	var points []point
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			switch d := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, p := range d.DataPoints {
+					points = append(points, point{flatten(p.Attributes), float64(p.Value)})
+				}
+			case metricdata.Gauge[int64]:
+				for _, p := range d.DataPoints {
+					points = append(points, point{flatten(p.Attributes), float64(p.Value)})
+				}
+			case metricdata.Histogram[float64]:
+				for _, p := range d.DataPoints {
+					points = append(points, point{flatten(p.Attributes), float64(p.Count)})
+				}
+			case metricdata.Histogram[int64]:
+				for _, p := range d.DataPoints {
+					points = append(points, point{flatten(p.Attributes), float64(p.Count)})
+				}
+			default:
+				t.Fatalf("metric %s has unhandled type %T", name, d)
+			}
+		}
+	}
+	return points
+}
+
+// value returns the value of the single data point of name whose attributes
+// include want, failing the test if there is not exactly one.
+func (e *testEnv) value(t *testing.T, name string, want map[string]string) float64 {
+	t.Helper()
+	var matches []point
+	for _, p := range e.collect(t, name) {
+		ok := true
+		for k, v := range want {
+			if p.attrs[k] != v {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("%s%v: got %d data points, want 1", name, want, len(matches))
+	}
+	return matches[0].value
 }
 
 // noRedirect lets tests observe the 302 instead of following it.
@@ -134,34 +239,112 @@ func TestChaosInjectsStoreFailuresAndExpires(t *testing.T) {
 	}
 }
 
-func TestMetricsExposeBoundedRouteLabels(t *testing.T) {
-	_, srv := newTestServer(t)
-	_, link := create(t, srv, `{"url":"https://example.com/metrics-test"}`)
-	get(t, srv.URL+"/r/"+link.Code)
-	get(t, srv.URL+"/r/unknown1")
-	get(t, srv.URL+"/healthz")
+// TestTelemetryContract pins the names and attributes that dashboards, SLO
+// rules and alerts are built on. If this test has to change, so do they.
+func TestTelemetryContract(t *testing.T) {
+	env := newTestEnv(t)
+	_, link := create(t, env.srv, `{"url":"https://example.com/metrics-test"}`)
+	get(t, env.srv.URL+"/r/"+link.Code)
+	get(t, env.srv.URL+"/r/unknown1")
+	get(t, env.srv.URL+"/no/such/route")
+	get(t, env.srv.URL+"/healthz")
 
-	_, body := get(t, srv.URL+"/metrics")
-	for _, want := range []string{
-		`http_requests_total{method="POST",route="/api/v1/links",status="201"} 1`,
-		`http_requests_total{method="GET",route="/r/{code}",status="302"} 1`,
-		`http_requests_total{method="GET",route="/r/{code}",status="404"} 1`,
-		`snip_links_created_total 1`,
-		`snip_redirects_total{result="hit"} 1`,
-		`snip_redirects_total{result="miss"} 1`,
-		`snip_cache_requests_total{result="miss"} 2`,
-		`snip_links_stored 1`,
-		`snip_chaos_active 0`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("metrics output is missing %q", want)
+	const duration = "http.server.request.duration"
+	checks := []struct {
+		metric string
+		attrs  map[string]string
+		want   float64
+	}{
+		{duration, map[string]string{"http.request.method": "POST", "http.route": "/api/v1/links", "http.response.status_code": "201"}, 1},
+		{duration, map[string]string{"http.request.method": "GET", "http.route": "/r/{code}", "http.response.status_code": "302"}, 1},
+		{duration, map[string]string{"http.request.method": "GET", "http.route": "/r/{code}", "http.response.status_code": "404"}, 1},
+		{"http.server.response.body.size", map[string]string{"http.route": "/r/{code}", "http.response.status_code": "302"}, 1},
+		{"http.server.active_requests", map[string]string{"http.request.method": "GET"}, 0},
+		{"snip.links.created", nil, 1},
+		{"snip.links.stored", nil, 1},
+		{"snip.redirects", map[string]string{"snip.redirect.result": "hit"}, 1},
+		{"snip.redirects", map[string]string{"snip.redirect.result": "miss"}, 1},
+		{"snip.cache.requests", map[string]string{"snip.cache.result": "miss"}, 2},
+		{"snip.chaos.active", nil, 0},
+		{"db.client.operation.duration", map[string]string{"db.operation.name": "put", "snip.store.result": "ok"}, 1},
+		{"db.client.operation.duration", map[string]string{"db.operation.name": "get", "snip.store.result": "not_found"}, 1},
+	}
+	for _, c := range checks {
+		if got := env.value(t, c.metric, c.attrs); got != c.want {
+			t.Errorf("%s%v = %v, want %v", c.metric, c.attrs, got, c.want)
 		}
 	}
-	// Raw paths and operational endpoints must never become label values.
-	for _, banned := range []string{link.Code, "unknown1", `route="/healthz"`, `route="/metrics"`} {
-		if strings.Contains(body, banned) {
-			t.Errorf("metrics output leaks %q", banned)
+
+	// Cardinality contract: http.route only ever holds a route pattern. An
+	// unmatched path is recorded without a route, raw paths never appear, and
+	// operational endpoints are not measured at all.
+	routes := map[string]bool{}
+	unrouted := 0
+	for _, p := range env.collect(t, duration) {
+		route, ok := p.attrs["http.route"]
+		if !ok {
+			unrouted++
+			if p.attrs["http.response.status_code"] != "404" {
+				t.Errorf("unrouted request has status %s, want 404", p.attrs["http.response.status_code"])
+			}
+			continue
 		}
+		routes[route] = true
+	}
+	if unrouted != 1 {
+		t.Errorf("got %d unrouted series, want 1", unrouted)
+	}
+	for route := range routes {
+		if route != "/api/v1/links" && route != "/r/{code}" {
+			t.Errorf("unexpected http.route %q", route)
+		}
+	}
+
+	// Trace contract: one server span per request, named "METHOD route", and
+	// the store call is a client span in the same trace.
+	names := map[string]int{}
+	for _, s := range env.spans.Ended() {
+		names[s.Name()]++
+		if s.SpanKind() != trace.SpanKindServer {
+			continue
+		}
+		// The semantic conventions want http.route on the server span, so a
+		// trace can be found by route as well as by span name.
+		route := ""
+		for _, kv := range s.Attributes() {
+			if kv.Key == "http.route" {
+				route = kv.Value.AsString()
+			}
+		}
+		// Requests that match no route have no route to report.
+		if i := strings.IndexByte(s.Name(), '/'); i >= 0 && route != s.Name()[i:] {
+			t.Errorf("server span %q: http.route = %q, want %q", s.Name(), route, s.Name()[i:])
+		}
+	}
+	for name, want := range map[string]int{
+		"POST /api/v1/links": 1,
+		"GET /r/{code}":      2,
+		"put links":          1,
+		"get links":          2,
+	} {
+		if names[name] != want {
+			t.Errorf("span %q: got %d, want %d (all spans: %v)", name, names[name], want, names)
+		}
+	}
+}
+
+func TestPanicIsRecoveredAndCounted(t *testing.T) {
+	env := newTestEnv(t)
+	api := http.NewServeMux()
+	api.HandleFunc("GET /boom", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	srv := httptest.NewServer(env.app.observe(api))
+	defer srv.Close()
+
+	if resp, _ := get(t, srv.URL+"/boom"); resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("got %d, want 500", resp.StatusCode)
+	}
+	if got := env.value(t, "snip.http.panics", nil); got != 1 {
+		t.Fatalf("snip.http.panics = %v, want 1", got)
 	}
 }
 
