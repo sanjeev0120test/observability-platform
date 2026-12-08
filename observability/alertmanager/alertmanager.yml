@@ -1,0 +1,35 @@
+# Routing mirrors the severity contract in the alert rules:
+#   page   -> wake someone up     (wire `pager` to PagerDuty / Opsgenie)
+#   ticket -> next working day    (wire `tickets` to Jira / Slack)
+#   info   -> never notifies; visible in Grafana only
+#
+# Receivers are intentionally empty so the stack runs offline. Add
+# pagerduty_configs / slack_configs / webhook_configs to make them real.
+route:
+  receiver: tickets
+  group_by: [alertname, service, slo]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+  routes:
+    - matchers: ['severity="page"']
+      receiver: pager
+      group_wait: 10s
+      repeat_interval: 1h
+    - matchers: ['severity="info"']
+      receiver: blackhole
+
+inhibit_rules:
+  # A paging burn alert makes the slow-burn ticket for the same SLO redundant.
+  - source_matchers: ['severity="page"', 'alertname=~"SLOErrorBudget.*"']
+    target_matchers: ['severity="ticket"', 'alertname=~"SLOErrorBudget.*"']
+    equal: [service, slo]
+  # If the service is down, do not also report everything that follows from it.
+  - source_matchers: ['alertname="SnipDown"']
+    target_matchers: ['service="snip"', 'alertname!="SnipDown"']
+    equal: [service]
+
+receivers:
+  - name: pager
+  - name: tickets
+  - name: blackhole

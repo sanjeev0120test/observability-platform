@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>snip - URL shortener</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .25rem; }
+  p.sub { margin-top: 0; opacity: .7; }
+  form { display: flex; gap: .5rem; margin: 1.5rem 0; }
+  input { flex: 1; padding: .6rem .8rem; font: inherit; border: 1px solid #8886; border-radius: .4rem; }
+  button { padding: .6rem 1.2rem; font: inherit; border: 0; border-radius: .4rem; background: #f46800; color: #fff; cursor: pointer; }
+  #out { padding: 1rem; border-radius: .4rem; background: #8881; min-height: 1.5rem; word-break: break-all; }
+  .err { color: #d33; }
+  footer { margin-top: 2rem; font-size: .85rem; opacity: .7; }
+</style>
+</head>
+<body>
+<h1>snip</h1>
+<p class="sub">Paste a long URL, get a short one.</p>
+<form id="f">
+  <input id="url" type="url" placeholder="https://example.com/a/very/long/path" required>
+  <button>Shorten</button>
+</form>
+<div id="out">Your short link will appear here.</div>
+<footer>
+  Observability: <a href="http://localhost:3000">Grafana</a> &middot;
+  <a href="/metrics">/metrics</a> &middot; <a href="/admin/chaos">chaos state</a>
+</footer>
+<script>
+document.getElementById('f').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const out = document.getElementById('out');
+  out.className = '';
+  out.textContent = 'Working...';
+  try {
+    const res = await fetch('/api/v1/links', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url: document.getElementById('url').value}),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.message || body.error);
+    out.textContent = '';
+    const a = document.createElement('a');
+    a.href = body.short_url;
+    a.textContent = body.short_url;
+    out.append(a, ' -> ' + body.url);
+  } catch (err) {
+    out.className = 'err';
+    out.textContent = err.message;
+  }
+});
+</script>
+</body>
+</html>
