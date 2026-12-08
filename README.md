@@ -1,9 +1,6 @@
 # observability-platform
 
-[![ci](https://github.com/sanjeev0120test/observability-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjeev0120test/observability-platform/actions/workflows/ci.yml)
-[![e2e](https://github.com/sanjeev0120test/observability-platform/actions/workflows/e2e.yml/badge.svg)](https://github.com/sanjeev0120test/observability-platform/actions/workflows/e2e.yml)
-
-A reference observability platform for one small service: OpenTelemetry-native
+Observability platform for service: OpenTelemetry-native
 instrumentation, a single collector, four correlated signals (metrics, logs, traces, profiles),
 SLOs and alerts generated from one definition file, and 27 Grafana dashboards generated from
 code. The whole thing starts with one command and proves itself with one script.
