@@ -77,7 +77,7 @@ services:
   # for infrastructure containers, profile scraper and host metrics agent.
   alloy:
     <<: *defaults
-    image: grafana/alloy:v1.22.0
+    image: grafana/alloy:v1.22.1
     command:
       - run
       - --server.http.listen-addr=0.0.0.0:12345
@@ -94,7 +94,7 @@ services:
   # ----------------------------------------------------------------- metrics
   prometheus:
     <<: *defaults
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.17.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -113,7 +113,7 @@ services:
 
   alertmanager:
     <<: *defaults
-    image: prom/alertmanager:v0.28.1
+    image: prom/alertmanager:v0.35.1
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/alertmanager
@@ -142,7 +142,7 @@ services:
   # ------------------------------------------------------------------ traces
   tempo:
     <<: *defaults
-    image: grafana/tempo:3.1.1
+    image: grafana/tempo:3.1.2
     user: "0"   # named volume is root-owned; fine for a local stack
     command: ["-config.file=/etc/tempo/tempo.yml"]
     volumes:
@@ -163,7 +163,7 @@ services:
   # ----------------------------------------------------------- visualisation
   grafana:
     <<: *defaults
-    image: grafana/grafana:13.3.2
+    image: grafana/grafana:13.4.0
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
