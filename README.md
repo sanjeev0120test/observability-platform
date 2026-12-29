@@ -470,6 +470,19 @@ runner and runs the smoke test against it, in about three minutes. It runs besid
 the stack, on every push to `main`, weekly (to catch upstream drift when nothing is merged)
 and on demand.
 
+Pull requests should pass `ci`, and `e2e` when that workflow is triggered. Dependabot merges
+only after checks succeed.
+
+Other workflows:
+
+| Workflow | When it runs | Purpose |
+|---|---|---|
+| [`gitleaks`](.github/workflows/gitleaks.yml) | Pull request, `main`, manual | Secret scan of git history |
+| [`codeql`](.github/workflows/codeql.yml) | Pull request, weekly, manual | CodeQL for Go and Python |
+| [`sbom`](.github/workflows/sbom.yml) | Weekly and manual | SPDX SBOM artifact |
+| [`scorecard`](.github/workflows/scorecard.yml) | Weekly and manual | OSSF Scorecard |
+| [`auto-merge`](.github/workflows/auto-merge.yml) | Pull request, workflow completion, hourly | Squash-merge eligible green PRs |
+
 ## Operating the stack
 
 ```bash
@@ -623,5 +636,5 @@ scripts/smoke.py                  end-to-end verification of a running stack
 docs/
   dashboards.md                   generated catalogue
   runbooks.md                     one section per alert
-.github/workflows/                ci (fast gate) and e2e (full stack)
+.github/workflows/                ci, e2e, gitleaks, codeql, sbom, scorecard, auto-merge
 ```
