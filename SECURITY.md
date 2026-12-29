@@ -22,7 +22,7 @@ We aim to acknowledge reports within 7 days.
 
 ## Repository controls
 
-Pull requests should pass `ci` (and `e2e` when triggered) before merge.
+The `main` ruleset requires a pull request and the `ci` jobs plus `secrets scan`.
+`e2e` runs when stack paths change and on `main`, but it is not a required merge check.
 Dependabot merges only after checks succeed.
-Direct pushes still run the Actions workflows afterward; treat a red tip as
-not releasable.
+Direct pushes to `main` are blocked. Treat a red tip as not releasable.
