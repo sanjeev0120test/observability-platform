@@ -478,7 +478,7 @@ Other workflows:
 | Workflow | When it runs | Purpose |
 |---|---|---|
 | [`gitleaks`](.github/workflows/gitleaks.yml) | Pull request, `main`, manual | Secret scan of git history |
-| [`codeql`](.github/workflows/codeql.yml) | Pull request, weekly, manual | CodeQL for Go and Python |
+| [`codeql`](.github/workflows/codeql.yml) | Pull request, push to main, weekly, manual | CodeQL for Go and Python |
 | [`sbom`](.github/workflows/sbom.yml) | Weekly and manual | SPDX SBOM artifact |
 | [`scorecard`](.github/workflows/scorecard.yml) | Weekly and manual | OSSF Scorecard |
 | [`auto-merge`](.github/workflows/auto-merge.yml) | Pull request, workflow completion, hourly | Squash-merge eligible green PRs |
